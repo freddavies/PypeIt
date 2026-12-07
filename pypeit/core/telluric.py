@@ -379,7 +379,10 @@ def shift_telluric(tell_model, loglam, dloglam, shift, stretch):
             Shifted telluric model. Shape = same size as input tell_model.
 
     """
-    loglam_shift = loglam[0] + np.arange(len(loglam)) * dloglam * stretch + shift * dloglam
+    # Stretch about the central pixel so that shift and stretch are (nearly) uncorrelated
+    nloglam = len(loglam)
+    imid = nloglam//2
+    loglam_shift = loglam[imid] + (np.arange(nloglam) - imid) * dloglam * stretch + shift * dloglam
     #loglam_shift = loglam + shift*dloglam
     tell_model_shift = np.interp(loglam_shift, loglam, tell_model)
     return tell_model_shift
@@ -484,6 +487,19 @@ def eval_telluric(theta_tell, tell_dict, ind_lower=None, ind_upper=None):
 #  Fitting routines        #
 ############################
 
+TELLFIT_HUBER_SCALE = 2.0
+"""Scale (in units of chi) at which the Huber loss used for the telluric fits
+changes from quadratic to linear."""
+
+
+def _ntheta_tell(arg_dict):
+    """
+    Number of telluric model parameters (atmosphere parameters plus resolution,
+    shift, and stretch) for the telluric model type in ``arg_dict``.
+    """
+    return arg_dict['tell_npca'] + 3 if arg_dict['tell_dict']['teltype'] == 'pca' else 4 + 3
+
+
 def tellfit_chi2(theta, flux, thismask, arg_dict):
     """
     Loss function which is optimized by differential evolution to perform the object + telluric model fitting for
@@ -568,10 +584,213 @@ def tellfit_chi2(theta, flux, thismask, arg_dict):
         return np.inf       # If everyting is masked retrun infinity
     else:
         chi_vec = totalmask * (flux - tell_model*obj_model) * np.sqrt(flux_ivar)
-        robust_scale = 2.0
-        huber_vec = scipy.special.huber(robust_scale, chi_vec)
+        huber_vec = scipy.special.huber(TELLFIT_HUBER_SCALE, chi_vec)
         loss_function = np.sum(huber_vec * totalmask)
         return loss_function
+
+def tellfit_resid(theta, flux, thismask, arg_dict):
+    """
+    Residual vector for the object + telluric model fit.
+
+    This is the vector version of :func:`tellfit_chi2` used by
+    `scipy.optimize.least_squares`_.  With ``loss='huber'`` and
+    ``f_scale=TELLFIT_HUBER_SCALE``, the ``cost`` computed by
+    `scipy.optimize.least_squares`_ is identical to the value returned by
+    :func:`tellfit_chi2`.
+
+    Parameters
+    ----------
+    theta : `numpy.ndarray`_
+        Parameter vector for the object + telluric model; see
+        :func:`tellfit_chi2`.
+    flux : `numpy.ndarray`_
+        The flux of the object being fit.
+    thismask : `numpy.ndarray`_
+        Good-pixel mask (True=good) selecting the pixels to fit.
+    arg_dict : :obj:`dict`
+        Dictionary with the parameters needed to evaluate the telluric and
+        object models; see :func:`tellfit`.
+
+    Returns
+    -------
+    `numpy.ndarray`_
+        Vector of ``chi = (flux - model)*sqrt(ivar)``, set to zero for masked
+        pixels.  Same shape as ``flux``.
+    """
+    nfit = _ntheta_tell(arg_dict)
+    tell_model = eval_telluric(theta[-nfit:], arg_dict['tell_dict'],
+                               ind_lower=arg_dict['ind_lower'], ind_upper=arg_dict['ind_upper'])
+    obj_model, model_gpm = arg_dict['obj_model_func'](theta[:-nfit], arg_dict['obj_dict'])
+    totalmask = thismask & model_gpm
+    return totalmask * (flux - tell_model*obj_model) * np.sqrt(arg_dict['ivar'])
+
+
+def tellfit_shift_scan(theta, flux, thismask, arg_dict, step=None):
+    """
+    Coarse estimate of the telluric wavelength shift from a 1D scan of the loss
+    function (:func:`tellfit_chi2`), with all other parameters held fixed.
+
+    The scan covers the full shift bounds in ``arg_dict['bounds']``, and the
+    minimum is refined with a parabola through the three lowest points.
+
+    Parameters
+    ----------
+    theta : `numpy.ndarray`_
+        Starting parameter vector; all values except the shift are held fixed.
+    flux : `numpy.ndarray`_
+        The flux of the object being fit.
+    thismask : `numpy.ndarray`_
+        Good-pixel mask (True=good) selecting the pixels to fit.
+    arg_dict : :obj:`dict`
+        Dictionary with the parameters needed to evaluate the telluric and
+        object models; see :func:`tellfit`.
+    step : :obj:`float`, optional
+        Step of the scan in pixels of the telluric model grid.  If None, use a
+        quarter of the line-spread-function sigma evaluated at the resolution
+        in ``theta``, but no less than 0.25 pixels.
+
+    Returns
+    -------
+    best_shift : :obj:`float`
+        Shift with the lowest loss.
+    shift_grid : `numpy.ndarray`_
+        The shifts that were evaluated.
+    loss : `numpy.ndarray`_
+        The loss function at each shift in ``shift_grid``.
+    """
+    ishift = len(theta) - 2
+    shift_min, shift_max = arg_dict['bounds'][ishift]
+    if step is None:
+        pix_per_sigma = 1.0/theta[-3]/(arg_dict['tell_dict']['dloglam']*np.log(10.0)) \
+                            / (2.0*np.sqrt(2.0*np.log(2.0)))
+        step = 0.25*np.fmax(pix_per_sigma, 1.0)
+    shift_grid = np.arange(shift_min, shift_max + 0.5*step, step)
+    shift_grid = shift_grid[shift_grid <= shift_max]
+    _theta = np.array(theta, dtype=float)
+    loss = np.empty(shift_grid.size, dtype=float)
+    for i, shift in enumerate(shift_grid):
+        _theta[ishift] = shift
+        loss[i] = tellfit_chi2(_theta, flux, thismask, arg_dict)
+    k = np.argmin(loss)
+    best_shift = shift_grid[k]
+    if 0 < k < shift_grid.size - 1 and np.all(np.isfinite(loss[k-1:k+2])):
+        curv = loss[k-1] - 2.0*loss[k] + loss[k+1]
+        if curv > 0:
+            best_shift += 0.5*(shift_grid[k+1]-shift_grid[k])*(loss[k-1] - loss[k+1])/curv
+    return best_shift, shift_grid, loss
+
+
+def _tellfit_lsq_stage(theta, free, flux, thismask, arg_dict, lower, upper, tol, verbose=0):
+    """
+    Run `scipy.optimize.least_squares`_ on the subset of parameters selected by
+    ``free``, holding the rest fixed.  Returns the updated full parameter
+    vector and the `scipy.optimize.least_squares`_ result object.
+    """
+    free = np.asarray(free)
+    _theta = np.array(theta, dtype=float)
+
+    def _resid(x):
+        _theta[free] = x
+        return tellfit_resid(_theta, flux, thismask, arg_dict)
+
+    x0 = np.clip(_theta[free], lower[free], upper[free])
+    res = scipy.optimize.least_squares(_resid, x0, bounds=(lower[free], upper[free]),
+                                       loss='huber', f_scale=TELLFIT_HUBER_SCALE,
+                                       x_scale='jac', method='trf', xtol=tol, ftol=tol,
+                                       verbose=verbose)
+    _theta[free] = res.x
+    return _theta, res
+
+
+def tellfit_least_squares(flux, thismask, arg_dict, init_from_last=None):
+    """
+    Staged local optimization of the object + telluric model using bounded
+    trust-region non-linear least squares (`scipy.optimize.least_squares`_)
+    with a Huber loss identical to :func:`tellfit_chi2`.
+
+    If ``init_from_last`` is None, the fit proceeds in three stages:
+
+        1. The object model is fixed at its initial guess
+           (``arg_dict['obj_dict']['obj_theta_guess']``) and the telluric
+           model at ``arg_dict['tell_guess']``, and the wavelength shift is
+           estimated with :func:`tellfit_shift_scan`.
+
+        2. With the shift and stretch fixed, the object model, telluric
+           model, and resolution are optimized with a loose tolerance.
+
+        3. All parameters are optimized jointly.
+
+    If ``init_from_last`` is provided (e.g., during the rejection iterations
+    of :func:`~pypeit.core.fitting.robust_optimize`), only the joint
+    optimization (stage 3) is performed, starting from ``init_from_last.x``.
+
+    This approach requires a loss function that is smooth in the parameters,
+    so it is only appropriate for ``teltype='pca'``.
+
+    Parameters
+    ----------
+    flux : `numpy.ndarray`_
+        The flux of the object being fit.
+    thismask : `numpy.ndarray`_
+        Good-pixel mask (True=good) selecting the pixels to fit.
+    arg_dict : :obj:`dict`
+        Dictionary with the parameters needed to evaluate the telluric and
+        object models; see :func:`tellfit`.  In addition to the keys used by
+        :func:`tellfit`, this requires ``tell_guess`` and, optionally,
+        ``lsq_tol`` (default 1e-8).
+    init_from_last : `scipy.optimize.OptimizeResult`_, optional
+        Result from a previous fit, used to initialize the optimization.
+
+    Returns
+    -------
+    `scipy.optimize.OptimizeResult`_
+        Result object with attributes ``x`` (best-fit parameters), ``fun``
+        (loss function at ``x``, as computed by :func:`tellfit_chi2`),
+        ``success``, ``status``, ``message``, ``nfev`` (total number of model
+        evaluations, including those for the finite-difference Jacobians and
+        the shift scan), and ``nit`` (total number of Jacobian evaluations).
+    """
+    bounds = arg_dict['bounds']
+    lower = np.array([b[0] for b in bounds], dtype=float)
+    upper = np.array([b[1] for b in bounds], dtype=float)
+    nparams = len(bounds)
+    ntheta_tell = _ntheta_tell(arg_dict)
+    tol = arg_dict.get('lsq_tol', 1e-8)
+    verbose = 1 if arg_dict.get('disp', False) else 0
+    nfev, nit = 0, 0
+
+    if init_from_last is not None:
+        theta = np.array(init_from_last.x, dtype=float)
+    else:
+        obj_dict = arg_dict['obj_dict']
+        theta_obj = obj_dict.get('obj_theta_guess', obj_dict.get('init_obj_opt_theta', None))
+        if theta_obj is None:
+            log.warning('No initial guess for the object model parameters is available; '
+                        'starting from the center of the parameter bounds.')
+            theta_obj = 0.5*(lower[:-ntheta_tell] + upper[:-ntheta_tell])
+        theta = np.clip(np.concatenate([np.asarray(theta_obj, dtype=float),
+                                        np.asarray(arg_dict['tell_guess'], dtype=float)]),
+                        lower, upper)
+        # Stage 1: coarse shift
+        shift, shift_grid, _ = tellfit_shift_scan(theta, flux, thismask, arg_dict)
+        theta[-2] = shift
+        nfev += shift_grid.size
+        # Stage 2: everything but shift and stretch, loose tolerance
+        theta, res = _tellfit_lsq_stage(theta, np.arange(nparams-2), flux, thismask, arg_dict,
+                                        lower, upper, 1e-4, verbose=verbose)
+        nfev += res.nfev*(1 + nparams - 2)
+        nit += res.njev
+
+    # Stage 3: joint refinement
+    theta, res = _tellfit_lsq_stage(theta, np.arange(nparams), flux, thismask, arg_dict,
+                                    lower, upper, tol, verbose=verbose)
+    nfev += res.nfev + res.njev*nparams
+    nit += res.njev
+
+    return scipy.optimize.OptimizeResult(x=theta, fun=tellfit_chi2(theta, flux, thismask, arg_dict),
+                                         success=res.success, status=res.status,
+                                         message=res.message, nfev=nfev, nit=nit)
+
 
 def tellfit(flux, thismask, arg_dict, init_from_last=None):
     """
@@ -606,6 +825,14 @@ def tellfit(flux, thismask, arg_dict, init_from_last=None):
                 - ``arg_dict['obj_dict']``:  Dictionary containing the
                   object model arguments which is passed to the
                   obj_model_func
+                - ``arg_dict['optimizer']``: (optional) Either
+                  ``'diff_evol'`` (default) to use
+                  `scipy.optimize.differential_evolution`_ or
+                  ``'least_squares'`` to use the staged local optimization
+                  in :func:`tellfit_least_squares`.
+                - ``arg_dict['tell_guess']``: Initial guess for the
+                  telluric model parameters (required if
+                  ``optimizer='least_squares'``).
 
         init_from_last (object, optional):
              Optional. Result object returned by the differential
@@ -646,31 +873,34 @@ def tellfit(flux, thismask, arg_dict, init_from_last=None):
     elif teltype == 'grid':
         ntheta_tell = 4+3 # Total number of telluric model parameters in grid mode
 
-    # Decide how to initialize
-    if init_from_last is not None:
-        # Use a Gaussian ball about the optimum from a previous iteration
-        init = np.array([[np.clip(param + ballsize*(bounds[i][1] - bounds[i][0]) * rng.standard_normal(1)[0],
-                                  bounds[i][0], bounds[i][1])
-                                  for i, param in enumerate(init_from_last.x)] for jsamp in range(nsamples)])
-    elif 'init_obj_opt_theta' in arg_dict['obj_dict']:
-        # Initialize from  the object parameters. Use a Gaussian ball about the best object model, and latin hypercube
-        # for the telluric parameters
-        bounds_obj = arg_dict['obj_dict']['bounds_obj']
-        init_obj = np.array([[np.clip(param + ballsize*(bounds_obj[i][1] - bounds_obj[i][0]) * rng.standard_normal(1)[0],
-                                      bounds_obj[i][0], bounds_obj[i][1]) for i, param in enumerate(arg_dict['obj_dict']['init_obj_opt_theta'])]
-                             for jsamp in range(nsamples)])
-        tell_lhs = utils.lhs(ntheta_tell, samples=nsamples)
-        init_tell = np.array([[bounds[-ntheta_tell+idim][0] + tell_lhs[isamp, idim] * (bounds[-ntheta_tell+idim][1] - bounds[-ntheta_tell+idim][0])
-                               for idim in range(ntheta_tell)] for isamp in range(nsamples)])
-        init = np.hstack((init_obj, init_tell))
+    if arg_dict.get('optimizer', 'diff_evol') == 'least_squares':
+        result = tellfit_least_squares(flux, thismask, arg_dict, init_from_last=init_from_last)
     else:
-        # If this is the first iteration and no object model optimum is presented, use a latin hypercube which is the default
-        init = 'latinhypercube'
+        # Decide how to initialize
+        if init_from_last is not None:
+            # Use a Gaussian ball about the optimum from a previous iteration
+            init = np.array([[np.clip(param + ballsize*(bounds[i][1] - bounds[i][0]) * rng.standard_normal(1)[0],
+                                      bounds[i][0], bounds[i][1])
+                                      for i, param in enumerate(init_from_last.x)] for jsamp in range(nsamples)])
+        elif 'init_obj_opt_theta' in arg_dict['obj_dict']:
+            # Initialize from  the object parameters. Use a Gaussian ball about the best object model, and latin hypercube
+            # for the telluric parameters
+            bounds_obj = arg_dict['obj_dict']['bounds_obj']
+            init_obj = np.array([[np.clip(param + ballsize*(bounds_obj[i][1] - bounds_obj[i][0]) * rng.standard_normal(1)[0],
+                                          bounds_obj[i][0], bounds_obj[i][1]) for i, param in enumerate(arg_dict['obj_dict']['init_obj_opt_theta'])]
+                                 for jsamp in range(nsamples)])
+            tell_lhs = utils.lhs(ntheta_tell, samples=nsamples)
+            init_tell = np.array([[bounds[-ntheta_tell+idim][0] + tell_lhs[isamp, idim] * (bounds[-ntheta_tell+idim][1] - bounds[-ntheta_tell+idim][0])
+                                   for idim in range(ntheta_tell)] for isamp in range(nsamples)])
+            init = np.hstack((init_obj, init_tell))
+        else:
+            # If this is the first iteration and no object model optimum is presented, use a latin hypercube which is the default
+            init = 'latinhypercube'
 
-    result = scipy.optimize.differential_evolution(tellfit_chi2, bounds, args=(flux, thismask, arg_dict,), seed=rng,
-                                                   init = init, updating='immediate', popsize=popsize, tol=tol
-                                                   recombination=arg_dict['recombination'], maxiter=arg_dict['diff_evol_maxiter'],
-                                                   polish=arg_dict['polish'], disp=arg_dict['disp'])
+        result = scipy.optimize.differential_evolution(tellfit_chi2, bounds, args=(flux, thismask, arg_dict,), seed=rng,
+                                                       init = init, updating='immediate', popsize=popsize, tol=tol,
+                                                       recombination=arg_dict['recombination'], maxiter=arg_dict['diff_evol_maxiter'],
+                                                       polish=arg_dict['polish'], disp=arg_dict['disp'])
                                         
     theta_obj  = result.x[:-ntheta_tell]
     theta_tell = result.x[-ntheta_tell:]
@@ -953,7 +1183,7 @@ def init_sensfunc_model(obj_params, iord, wave, counts_per_ang, ivar, gpm, tellm
                     exptime=obj_params['exptime'], flam_true=flam_true,
                     flam_true_gpm=flam_true_gpm, func=obj_params['func'],
                     polyorder=obj_params['polyorder_vec'][iord], bounds_obj=bounds_obj,
-                    init_obj_opt_theta = pypeitFit.fitc)
+                    init_obj_opt_theta = pypeitFit.fitc, obj_theta_guess=pypeitFit.fitc)
 
 
     if obj_params['debug']:
@@ -1070,7 +1300,10 @@ def init_qso_model(obj_params, iord, wave, flux, ivar, mask, tellmodel):
     bounds_pca = [(i, j) for i, j in zip(coeff_min, coeff_max)]        # Coefficients:  determined from PCA model
     bounds_obj = bounds_z + bounds_flam + bounds_pca
     # Create the obj_dict
-    obj_dict = dict(npca=obj_params['npca'], pca_dict=qso_pca_dict)
+    # Initial guess (used by the least-squares optimizer): fiducial redshift, estimated
+    # normalization, and median PCA coefficients
+    obj_theta_guess = np.concatenate([[obj_params['z_qso'], flam_norm], np.median(coeffs, axis=0)])
+    obj_dict = dict(npca=obj_params['npca'], pca_dict=qso_pca_dict, obj_theta_guess=obj_theta_guess)
 
     return obj_dict, bounds_obj
 
@@ -1175,7 +1408,8 @@ def init_star_model(obj_params, iord, wave, flux, ivar, mask, tellmodel):
                    for this_coeff in coeff]
     # Create the obj_dict
     obj_dict = dict(wave=wave, wave_min=wave_min, wave_max=wave_max, flam_true=flam_true, func=obj_params['func'],
-                    model=obj_params['model'], polyorder=obj_params['polyorder_vec'][iord])
+                    model=obj_params['model'], polyorder=obj_params['polyorder_vec'][iord],
+                    obj_theta_guess=coeff)
 
     if obj_params['debug']:
         plt.plot(wave, flux, drawstyle='steps-mid', alpha=0.7, zorder=5, label='star spectrum')
@@ -1298,7 +1532,8 @@ def init_poly_model(obj_params, iord, wave, flux, ivar, mask, tellmodel):
                    for this_coeff in coeff]
     # Create the obj_dict
     obj_dict = dict(wave=wave, wave_min=wave_min, wave_max=wave_max, polymodel=polymodel, func=obj_params['func'],
-                    model=obj_params['model'], polyorder=obj_params['polyorder_vec'][iord])
+                    model=obj_params['model'], polyorder=obj_params['polyorder_vec'][iord],
+                    obj_theta_guess=coeff)
 
     if obj_params['debug']:
         plt.plot(wave, flux, drawstyle='steps-mid', alpha=0.7, zorder=5, label='observed spectrum')
@@ -1352,7 +1587,7 @@ def sensfunc_telluric(wave, counts, counts_ivar, counts_mask, exptime, airmass, 
                       delta_coeff_bounds=(-20.0, 20.0), minmax_coeff_bounds=(-5.0, 5.0),
                       sn_clip=30.0, ballsize=5e-4, only_orders=None, maxiter=3, lower=3.0,
                       upper=3.0, tol=1e-3, popsize=30, recombination=0.7, polish=True, disp=False,
-                      debug_init=False, debug=False):
+                      optimizer='diff_evol', debug_init=False, debug=False):
     r"""
     Compute a sensitivity function from a standard star spectrum by
     simultaneously fitting a polynomial sensitivity function and a telluric
@@ -1519,7 +1754,7 @@ def sensfunc_telluric(wave, counts, counts_ivar, counts_mask, exptime, airmass, 
                       resln_guess=resln_guess, resln_frac_bounds=resln_frac_bounds, sn_clip=sn_clip,
                       maxiter=maxiter,  lower=lower, upper=upper, tol=tol, 
                       popsize=popsize, recombination=recombination, polish=polish, disp=disp,
-                      sensfunc=True, debug=debug)
+                      optimizer=optimizer, sensfunc=True, debug=debug)
     TelObj.run(only_orders=only_orders)
 
     return TelObj
@@ -1563,7 +1798,7 @@ def qso_telluric(spec1dfile, telgridfile,  pca_file, z_qso, telloutfile, outfile
                  teltype='pca', tell_npca=5,
                  bounds_norm=(0.1, 3.0), tell_norm_thresh=0.9, sn_clip=30.0, only_orders=None,
                  maxiter=3, tol=1e-3, popsize=30, recombination=0.7, polish=True, disp=False,
-                 resln_frac_bounds=(0.6,1.4), pix_shift_bounds=(-5.0,5.0),
+                 resln_frac_bounds=(0.6,1.4), pix_shift_bounds=(-5.0,5.0), optimizer='diff_evol',
                  debug_init=False, debug=False, show=False,
                  chk_version=True):
     """
@@ -1688,11 +1923,13 @@ def qso_telluric(spec1dfile, telgridfile,  pca_file, z_qso, telloutfile, outfile
                     if bal_wv_min_max is not None else mask & qsomask
 
     # parameters lowered for testing
-    TelObj = Telluric(wave, flux, ivar, mask_tot, telgridfile, obj_params, init_qso_model,
-                      eval_qso_model, pix_shift_bounds=pix_shift_bounds,
-                      sn_clip=sn_clip, maxiter=maxiter, tol=tol, popsize=popsize, teltype=teltype,
-                      tell_npca=tell_npca, recombination=recombination, polish=polish,
-                      disp=disp, debug=debug)
+    TelObj = Telluric(wave, flux, ivar, mask_tot, telgridfile,
+                      obj_params, init_qso_model, eval_qso_model,
+                      resln_frac_bounds=resln_frac_bounds, pix_shift_bounds=pix_shift_bounds,
+                      sn_clip=sn_clip, maxiter=maxiter, tol=tol, popsize=popsize,
+                      teltype=teltype, tell_npca=tell_npca,
+                      recombination=recombination, polish=polish,
+                      disp=disp, optimizer=optimizer, debug=debug)
     TelObj.run(only_orders=only_orders)
     TelObj.to_file(telloutfile, overwrite=True)
 
@@ -1741,7 +1978,7 @@ def star_telluric(spec1dfile, telgridfile, telloutfile, outfile, star_type=None,
                   mask_helium_lines=False, hydrogen_mask_wid=10., delta_coeff_bounds=(-20.0, 20.0),
                   minmax_coeff_bounds=(-5.0, 5.0), only_orders=None, sn_clip=30.0, maxiter=3,
                   tol=1e-3, popsize=30, recombination=0.7, polish=True, disp=False,
-                  resln_frac_bounds=(0.3,1.5), pix_shift_bounds=(-5.0,5.0),
+                  resln_frac_bounds=(0.3,1.5), pix_shift_bounds=(-5.0,5.0), optimizer='diff_evol',
                   debug_init=False, debug=False, show=False,
                   chk_version=True):
     """
@@ -1797,15 +2034,18 @@ def star_telluric(spec1dfile, telgridfile, telloutfile, outfile, star_type=None,
     mask_bad, mask_recomb, mask_tell = flux_calib.get_mask(wave, flux, ivar, mask,
                                               mask_hydrogen_lines=mask_hydrogen_lines,
                                               mask_helium_lines=mask_helium_lines,
-                                              mask_telluric=False, hydrogen_mask_wid=hydrogen_mask_wid)
+                                              mask_telluric=False,
+                                              hydrogen_mask_wid=hydrogen_mask_wid)
     mask_tot = mask_bad & mask_recomb & mask_tell
 
     # parameters lowered for testing
-    TelObj = Telluric(wave, flux, ivar, mask_tot, telgridfile, obj_params, init_star_model,
-                      eval_star_model, pix_shift_bounds=pix_shift_bounds,
+    TelObj = Telluric(wave, flux, ivar, mask_tot, telgridfile,
+                      obj_params, init_star_model, eval_star_model,
+                      resln_frac_bounds=resln_frac_bounds, pix_shift_bounds=pix_shift_bounds,
                       teltype=teltype, tell_npca=tell_npca,
                       sn_clip=sn_clip, tol=tol, popsize=popsize,
-                      recombination=recombination, polish=polish, disp=disp, debug=debug)
+                      recombination=recombination, polish=polish, disp=disp, optimizer=optimizer,
+                      debug=debug)
     TelObj.run(only_orders=only_orders)
     TelObj.to_file(telloutfile, overwrite=True)
 
@@ -1853,7 +2093,7 @@ def poly_telluric(spec1dfile, telgridfile, telloutfile, outfile, z_obj=0.0, func
                   tell_npca=5, delta_coeff_bounds=(-20.0, 20.0), minmax_coeff_bounds=(-5.0, 5.0),
                   only_orders=None, sn_clip=30.0, maxiter=3, tol=1e-3, popsize=30,
                   recombination=0.7, polish=True, disp=False,
-                  resln_frac_bounds=(0.3,1.5), pix_shift_bounds=(-5.0,5.0),
+                  resln_frac_bounds=(0.3,1.5), pix_shift_bounds=(-5.0,5.0), optimizer='diff_evol',
                   debug_init=False, debug=False, show=False, chk_version=True):
     """
     This needs a doc string.
@@ -1903,10 +2143,12 @@ def poly_telluric(spec1dfile, telgridfile, telloutfile, outfile, z_obj=0.0, func
         mask_tot &= np.logical_not(create_bal_mask(wave, fit_wv_min_max))
 
     # parameters lowered for testing
-    TelObj = Telluric(wave, flux, ivar, mask_tot, telgridfile, obj_params, init_poly_model,
-                      eval_poly_model, pix_shift_bounds=pix_shift_bounds,
+    TelObj = Telluric(wave, flux, ivar, mask_tot, telgridfile,
+                      obj_params, init_poly_model, eval_poly_model,
+                      resln_frac_bounds=resln_frac_bounds, pix_shift_bounds=pix_shift_bounds,
                       sn_clip=sn_clip, maxiter=maxiter, tol=tol, popsize=popsize, teltype=teltype,
-                      tell_npca=tell_npca, recombination=recombination, polish=polish, disp=disp, debug=debug)
+                      tell_npca=tell_npca, recombination=recombination, polish=polish, disp=disp, optimizer=optimizer,
+                      debug=debug)
     TelObj.run(only_orders=only_orders)
     TelObj.to_file(telloutfile, overwrite=True)
 
@@ -2214,6 +2456,13 @@ class Telluric(datamodel.DataContainer):
             Argument for `scipy.optimize.differential_evolution`_ that prints
             status messages to the screen indicating the status of the
             optimization. See description above.
+        optimizer (:obj:`str`, optional):
+            Optimization method. ``'diff_evol'`` (default) uses
+            `scipy.optimize.differential_evolution`_ (see ``tol``,
+            ``popsize``, ``recombination``, ``polish``, ``ballsize``).
+            ``'least_squares'`` uses the staged local optimization in
+            :func:`tellfit_least_squares`, which is much faster but only
+            available for ``teltype='pca'``.
         sensfunc (:obj:`bool`, optional):
             This option is used for usage of this class for joint telluric
             fitting and sensitivity function computation. If True, the input
@@ -2293,6 +2542,7 @@ class Telluric(datamodel.DataContainer):
                  'ballsize',
                  'diff_evol_maxiter',
                  'disp',
+                 'optimizer',
                  'sensfunc',
                  'debug',
 
@@ -2399,9 +2649,10 @@ class Telluric(datamodel.DataContainer):
     def __init__(self, wave, flux, ivar, gpm, telgridfile, obj_params, init_obj_model, eval_obj_model,
                  log10_blaze_function=None, ech_orders=None, sn_clip=30.0, teltype='pca', tell_npca=4,
                  airmass_guess=1.5, resln_guess=None, resln_frac_bounds=(0.3, 1.5), pix_shift_bounds=(-5.0, 5.0),
-                 pix_stretch_bounds=(0.98,1.02), maxiter=2, sticky=True, lower=3.0, upper=3.0,
+                 pix_stretch_bounds=(0.999,1.001), maxiter=2, sticky=True, lower=3.0, upper=3.0,
                  seed=777, ballsize = 5e-4, tol=1e-3, diff_evol_maxiter=1000,  popsize=30,
-                 recombination=0.7, polish=True, disp=False, sensfunc=False, debug=False):
+                 recombination=0.7, polish=True, disp=False, optimizer='diff_evol', sensfunc=False,
+                 debug=False):
 
         # Instantiate as an empty DataContainer
         super().__init__()
@@ -2443,6 +2694,13 @@ class Telluric(datamodel.DataContainer):
         self.polish = polish
         # Turn on disp for the differential_evolution if debug mode is turned on.
         self.disp = disp or debug
+        if optimizer not in ['diff_evol', 'least_squares']:
+            raise PypeItError(f'Unknown optimizer {optimizer}; must be diff_evol or least_squares.')
+        if optimizer == 'least_squares' and teltype != 'pca':
+            log.warning('The least_squares optimizer requires a smooth loss function and is only '
+                        'available for teltype=pca.  Using diff_evol.')
+            optimizer = 'diff_evol'
+        self.optimizer = optimizer
         self.sensfunc = sensfunc
         self.debug = debug
 
@@ -2545,7 +2803,8 @@ class Telluric(datamodel.DataContainer):
                                  ballsize=self.ballsize, bounds=bounds_iord, rng=self.rng,
                                  diff_evol_maxiter=self.diff_evol_maxiter, tol=self.tol,
                                  popsize=self.popsize, recombination=self.recombination,
-                                 polish=self.polish, disp=self.disp, debug=debug)
+                                 polish=self.polish, disp=self.disp, debug=debug,
+                                 optimizer=self.optimizer, tell_guess=self.tell_guess)
             self.arg_dict_list[iord] = arg_dict_iord
 
         # 6) Initalize the output tables
