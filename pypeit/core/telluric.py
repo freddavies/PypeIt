@@ -637,6 +637,7 @@ def tellfit(flux, thismask, arg_dict, init_from_last=None):
     ballsize = arg_dict['ballsize'] # Ballsize for initialization from a previous optimum
     nparams = len(bounds) # Number of parameters in the model
     popsize = arg_dict['popsize'] # Note this does nothing if the init is done from a previous iteration or optimum
+    tol = arg_dict['tol']
     nsamples = arg_dict['popsize']*nparams
     teltype = arg_dict['tell_dict']['teltype']
     # FD: Assumes shift and stretch are turned on.
@@ -659,7 +660,7 @@ def tellfit(flux, thismask, arg_dict, init_from_last=None):
                                       bounds_obj[i][0], bounds_obj[i][1]) for i, param in enumerate(arg_dict['obj_dict']['init_obj_opt_theta'])]
                              for jsamp in range(nsamples)])
         tell_lhs = utils.lhs(ntheta_tell, samples=nsamples)
-        init_tell = np.array([[bounds[-idim][0] + tell_lhs[isamp, idim] * (bounds[-idim][1] - bounds[-idim][0])
+        init_tell = np.array([[bounds[-ntheta_tell+idim][0] + tell_lhs[isamp, idim] * (bounds[-ntheta_tell+idim][1] - bounds[-ntheta_tell+idim][0])
                                for idim in range(ntheta_tell)] for isamp in range(nsamples)])
         init = np.hstack((init_obj, init_tell))
     else:
@@ -667,7 +668,7 @@ def tellfit(flux, thismask, arg_dict, init_from_last=None):
         init = 'latinhypercube'
 
     result = scipy.optimize.differential_evolution(tellfit_chi2, bounds, args=(flux, thismask, arg_dict,), seed=rng,
-                                                   init = init, updating='immediate', popsize=popsize,
+                                                   init = init, updating='immediate', popsize=popsize, tol=tol
                                                    recombination=arg_dict['recombination'], maxiter=arg_dict['diff_evol_maxiter'],
                                                    polish=arg_dict['polish'], disp=arg_dict['disp'])
                                         
