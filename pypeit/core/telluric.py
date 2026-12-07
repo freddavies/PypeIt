@@ -1338,7 +1338,7 @@ def eval_qso_model(theta, obj_dict):
     #ln_pca_pri = qso_pca.pca_lnprior(theta_PCA, arg_dict['pca_dict'])
     #ln_pca_pri = 0.0
     #flux_model, tell_model, spec_model, modelmask
-    return qso_pca_model, (qso_pca_model > 0.0)
+    return qso_pca_model, np.isfinite(qso_pca_model)
 
 
 ##############
@@ -1459,7 +1459,7 @@ def eval_star_model(theta, obj_dict):
     ymult = coadd.poly_model_eval(theta, func, model, wave_star, wave_min, wave_max)
     star_model = ymult*flam_true
 
-    return star_model, (star_model > 0.0)
+    return star_model, (flam_true > 0.0)
 
 
 ####################
@@ -1576,7 +1576,7 @@ def eval_poly_model(theta, obj_dict):
     polymodel = coadd.poly_model_eval(theta, obj_dict['func'], obj_dict['model'],
                                       obj_dict['wave'], obj_dict['wave_min'], obj_dict['wave_max'])
 
-    return polymodel, (polymodel > 0.0)
+    return polymodel, np.isfinite(polymodel)
 
 
 def sensfunc_telluric(wave, counts, counts_ivar, counts_mask, exptime, airmass, std_spec,
