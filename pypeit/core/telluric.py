@@ -109,9 +109,13 @@ def qso_pca_eval(theta,qso_pca_dict):
     z_qso = theta[0]
     norm = theta[1]
     A = theta[2:]
-    dshift = int(np.round(np.log10((1.0 + z_qso)/(1.0 + z_fid))/dloglam))
-    C_now = np.roll(C[:npca,:], dshift, axis=1)
-    return norm*np.exp(np.dot(np.append(1.0,A),C_now))
+    qso_noshift = norm*np.exp(np.dot(np.append(1.0,A),C[:npca]))
+    
+    # Shift the PCA model smoothly with interpolation
+    dshift = np.log10((1.0 + z_qso)/(1.0 + z_fid))/dloglam
+    qso_shift = np.interp(np.arange(len(C[0]))-dshift,np.arange(len(C[0])),qso_noshift)
+    
+    return qso_shift #norm*np.exp(np.dot(np.append(1.0,A),C_now))
 
 # TODO The prior is not currently used, but this is left in here anyway.
 #def qso_pca_lnprior(theta,qso_pca_dict):
@@ -2043,7 +2047,7 @@ def star_telluric(spec1dfile, telgridfile, telloutfile, outfile, star_type=None,
                       obj_params, init_star_model, eval_star_model,
                       resln_frac_bounds=resln_frac_bounds, pix_shift_bounds=pix_shift_bounds,
                       teltype=teltype, tell_npca=tell_npca,
-                      sn_clip=sn_clip, tol=tol, popsize=popsize,
+                      sn_clip=sn_clip, maxiter=maxiter, tol=tol, popsize=popsize,
                       recombination=recombination, polish=polish, disp=disp, optimizer=optimizer,
                       debug=debug)
     TelObj.run(only_orders=only_orders)
