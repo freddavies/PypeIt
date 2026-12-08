@@ -11,6 +11,7 @@ import numpy as np
 import scipy.interpolate
 import scipy.optimize
 import scipy.signal
+import scipy.sparse
 import scipy.special
 
 from astropy import table
@@ -83,7 +84,8 @@ def qso_init_pca(filename,wave_grid,redshift,npca):
     # Generate a mixture model for the coefficients prior, what should ngauss be?
     #prior = mixture.GaussianMixture(n_components = npca-1).fit(coeffs_c[:, 1:npca])
     # Construct the PCA dict
-    qso_pca_dict = {'npca': npca, 'components': pca_comp_new, 'coeffs': coeffs_c, 'z_fid': redshift, 'dloglam': dloglam}
+    qso_pca_dict = {'npca': npca, 'components': pca_comp_new, 'coeffs': coeffs_c, 'z_fid': redshift,
+                    'dloglam': dloglam, 'loglam': loglam}
     return qso_pca_dict
 
 def qso_pca_eval(theta,qso_pca_dict):
@@ -111,9 +113,11 @@ def qso_pca_eval(theta,qso_pca_dict):
     A = theta[2:]
     qso_noshift = norm*np.exp(np.dot(np.append(1.0,A),C[:npca]))
     
-    # Shift the PCA model smoothly with interpolation
-    dshift = np.log10((1.0 + z_qso)/(1.0 + z_fid))/dloglam
-    qso_shift = np.interp(np.arange(len(C[0]))-dshift,np.arange(len(C[0])),qso_noshift)
+    # Shift the PCA model smoothly by interpolating in log wavelength.  This
+    # does not assume uniform sampling in log wavelength, so it also works on
+    # the native pixels of the data.
+    loglam = qso_pca_dict['loglam']
+    qso_shift = np.interp(loglam - np.log10((1.0 + z_qso)/(1.0 + z_fid)), loglam, qso_noshift)
     
     return qso_shift #norm*np.exp(np.dot(np.append(1.0,A),C_now))
 
@@ -457,9 +461,6 @@ def eval_telluric(theta_tell, tell_dict, ind_lower=None, ind_upper=None):
     # Deal with padding for the convolutions
     ind_lower_pad = np.fmax(ind_lower - tell_dict['tell_pad_pix'], 0)
     ind_upper_pad = np.fmin(ind_upper + tell_dict['tell_pad_pix'], tell_dict['wave_grid'].size - 1)
-    ## FW: There is an extreme case with ind_upper == ind_upper_pad, the previous -0 won't work
-    ind_lower_final = ind_lower_pad if ind_lower_pad == ind_lower else ind_lower - ind_lower_pad
-    ind_upper_final = ind_upper_pad if ind_upper_pad == ind_upper else ind_upper - ind_upper_pad
 
     if teltype == 'pca':
         # Evaluate PCA model after truncating the wavelength range
@@ -485,7 +486,94 @@ def eval_telluric(theta_tell, tell_dict, ind_lower=None, ind_upper=None):
                                    np.log10(tell_dict['wave_grid'][ind_lower_pad:ind_upper_pad+1]),
                                    tell_dict['dloglam'], theta_tell[-2], theta_tell[-1])
 
-    return tellmodel_out[ind_lower_final:ind_upper_final]
+    # Trim the padding; the output covers ind_lower to ind_upper (inclusive)
+    return tellmodel_out[ind_lower - ind_lower_pad:ind_upper - ind_lower_pad + 1]
+
+def pixel_integration_matrix(wave_model, wave_pix):
+    """
+    Construct the sparse linear operator that integrates a model, sampled on
+    the (fine) grid ``wave_model`` and treated as piecewise linear between the
+    grid points, over the wavelength extent of each pixel centered at
+    ``wave_pix``.  The pixel boundaries are the midpoints between adjacent
+    pixel centers, and the first/last boundaries are extrapolated by half a
+    pixel.
+
+    The result is normalized so that each row sums to unity; i.e., applying the
+    operator to a model returns the pixel-averaged model.
+
+    Parameters
+    ----------
+    wave_model : `numpy.ndarray`_, shape (nmodel,)
+        Monotonically increasing wavelength grid of the model.
+    wave_pix : `numpy.ndarray`_, shape (npix,)
+        Monotonically increasing wavelengths of the pixel centers.  Must
+        have at least two elements.
+
+    Returns
+    -------
+    `scipy.sparse.csr_matrix`_
+        Sparse matrix with shape ``(npix, nmodel)`` such that
+        ``M @ model`` is the pixel-averaged model.
+    """
+    x = np.asarray(wave_model, dtype=float)
+    c = np.asarray(wave_pix, dtype=float)
+    if c.size < 2:
+        raise PypeItError('Need at least two pixels to construct the pixel boundaries.')
+    if np.any(np.diff(c) <= 0) or np.any(np.diff(x) <= 0):
+        raise PypeItError('Model and pixel wavelengths must be strictly increasing.')
+    edges = np.empty(c.size + 1, dtype=float)
+    edges[1:-1] = 0.5*(c[1:] + c[:-1])
+    edges[0] = c[0] - 0.5*(c[1] - c[0])
+    edges[-1] = c[-1] + 0.5*(c[-1] - c[-2])
+    if edges[0] < x[0] or edges[-1] > x[-1]:
+        log.warning('Model grid does not fully cover the pixel boundaries; edge pixels will be '
+                    'averaged over the covered fraction only.')
+        edges = np.clip(edges, x[0], x[-1])
+    # Break the integration range at every model grid point and pixel boundary;
+    # each sub-interval lies within one model segment and one pixel.
+    bp = np.union1d(x[(x > edges[0]) & (x < edges[-1])], edges)
+    u, v = bp[:-1], bp[1:]
+    mid = 0.5*(u + v)
+    ipix = np.clip(np.searchsorted(edges, mid, side='right') - 1, 0, c.size - 1)
+    jseg = np.clip(np.searchsorted(x, mid, side='right') - 1, 0, x.size - 2)
+    h = x[jseg+1] - x[jseg]
+    tu = (u - x[jseg])/h
+    tv = (v - x[jseg])/h
+    w = v - u
+    vals = np.concatenate([0.5*w*((1.0 - tu) + (1.0 - tv)), 0.5*w*(tu + tv)])
+    rows = np.concatenate([ipix, ipix])
+    cols = np.concatenate([jseg, jseg + 1])
+    mat = scipy.sparse.csr_matrix((vals, (rows, cols)), shape=(c.size, x.size))
+    norm = np.asarray(mat.sum(axis=1)).ravel()
+    return scipy.sparse.diags(1.0/norm) @ mat
+
+
+def eval_telluric_pix(theta_tell, arg_dict):
+    """
+    Evaluate the telluric model (see :func:`eval_telluric`) and, if
+    ``arg_dict`` contains a pixelization operator (``pix_matrix``; see
+    :func:`pixel_integration_matrix`), integrate it over the native pixels of
+    the data.
+
+    Parameters
+    ----------
+    theta_tell : `numpy.ndarray`_
+        Telluric model parameters; see :func:`eval_telluric`.
+    arg_dict : :obj:`dict`
+        Dictionary with (at least) ``tell_dict``, ``ind_lower``, and
+        ``ind_upper``, and optionally ``pix_matrix``.
+
+    Returns
+    -------
+    `numpy.ndarray`_
+        Telluric model on the model grid (if no ``pix_matrix`` is given) or
+        on the native pixels of the data.
+    """
+    tell_model = eval_telluric(theta_tell, arg_dict['tell_dict'],
+                               ind_lower=arg_dict['ind_lower'], ind_upper=arg_dict['ind_upper'])
+    pix_matrix = arg_dict.get('pix_matrix', None)
+    return tell_model if pix_matrix is None else pix_matrix @ tell_model
+
 
 ############################
 #  Fitting routines        #
@@ -579,8 +667,7 @@ def tellfit_chi2(theta, flux, thismask, arg_dict):
     theta_obj = theta[:-nfit]
     theta_tell = theta[-nfit:]
 
-    tell_model = eval_telluric(theta_tell, arg_dict['tell_dict'],
-                                 ind_lower=arg_dict['ind_lower'], ind_upper=arg_dict['ind_upper'])
+    tell_model = eval_telluric_pix(theta_tell, arg_dict)
     obj_model, model_gpm = obj_model_func(theta_obj, arg_dict['obj_dict'])
 
     totalmask = thismask & model_gpm
@@ -622,8 +709,7 @@ def tellfit_resid(theta, flux, thismask, arg_dict):
         pixels.  Same shape as ``flux``.
     """
     nfit = _ntheta_tell(arg_dict)
-    tell_model = eval_telluric(theta[-nfit:], arg_dict['tell_dict'],
-                               ind_lower=arg_dict['ind_lower'], ind_upper=arg_dict['ind_upper'])
+    tell_model = eval_telluric_pix(theta[-nfit:], arg_dict)
     obj_model, model_gpm = arg_dict['obj_model_func'](theta[:-nfit], arg_dict['obj_dict'])
     totalmask = thismask & model_gpm
     return totalmask * (flux - tell_model*obj_model) * np.sqrt(arg_dict['ivar'])
@@ -824,6 +910,11 @@ def tellfit(flux, thismask, arg_dict, init_from_last=None):
                 - ``arg_dict['ind_upper']``: Upper index into the
                   telluric model wave_grid to trim down the telluric
                   model.
+                - ``arg_dict['pix_matrix']``: (optional) Sparse operator
+                  that integrates the telluric model from the model grid
+                  onto the native pixels of ``flux``; see
+                  :func:`pixel_integration_matrix`.  If not provided,
+                  ``flux`` must be sampled on the telluric model grid.
                 - ``arg_dict['obj_model_func']``: User provided function
                   for evaluating the object model
                 - ``arg_dict['obj_dict']``:  Dictionary containing the
@@ -908,8 +999,7 @@ def tellfit(flux, thismask, arg_dict, init_from_last=None):
                                         
     theta_obj  = result.x[:-ntheta_tell]
     theta_tell = result.x[-ntheta_tell:]
-    tell_model = eval_telluric(theta_tell, arg_dict['tell_dict'],
-                                 ind_lower=arg_dict['ind_lower'], ind_upper=arg_dict['ind_upper'])
+    tell_model = eval_telluric_pix(theta_tell, arg_dict)
     obj_model, modelmask = obj_model_func(theta_obj, arg_dict['obj_dict'])
     totalmask = thismask & modelmask
     chi_vec = totalmask*(flux - tell_model*obj_model)*np.sqrt(flux_ivar)
@@ -1329,7 +1419,7 @@ def eval_qso_model(theta, obj_dict):
     Returns
     -------
     qso_pca_model : array with same shape as the PCA vectors (stored in the obj_dict['pca_dict'])
-       PCA vectors were already interpolated onto the telluric model grid by init_qso_model
+       PCA vectors were already interpolated onto the wavelengths of the data by init_qso_model
 
     gpm : `numpy.ndarray`_ : array with same shape as the qso_pca_model
        Good pixel mask indicating where the model is valid
@@ -1445,7 +1535,7 @@ def eval_star_model(theta, obj_dict):
     Returns
     -------
     star_model : `numpy.ndarray`_
-        PCA vectors were already interpolated onto the telluric model grid by init_qso_model.
+        PCA vectors were already evaluated on the wavelengths of the data.
         array with same shape obj_dict['wave']
 
     gpm : `numpy.ndarray`_
@@ -2542,7 +2632,6 @@ class Telluric(datamodel.DataContainer):
                  'lower',
                  'upper',
                  'seed',
-                 'rng',
                  'ballsize',
                  'diff_evol_maxiter',
                  'disp',
@@ -2571,7 +2660,8 @@ class Telluric(datamodel.DataContainer):
                  'ivar_arr',
                  'mask_arr',
                  'log10_blaze_func_arr',
-                 'wave_mask_arr',
+                 'wave_gpm_arr',
+                 'pix_matrix_list',
 
                  'ind_lower',
                  'ind_upper',
@@ -2665,7 +2755,7 @@ class Telluric(datamodel.DataContainer):
         # 1) assignement of relevant input arguments
         # 2) reshape all spectra to be shape (nspec, norders) which the code operates on
         # 3) read in and initalize the telluric grid
-        # 4) Interpolate spectra onto the fixed telluric wavelength grid, clip S/N
+        # 4) Prepare the data on its native pixels (no resampling), clip S/N
         # 5) Loop over orders to initialize object models, and determine index range of fits
         # 6) Initalize the output tables
 
@@ -2687,9 +2777,10 @@ class Telluric(datamodel.DataContainer):
         self.lower = lower
         self.upper = upper
         # Optimizer requires a seed. This guarantees that the fit will be
-        # deterministic and hence reproducible
+        # deterministic and hence reproducible.  Each order gets its own
+        # random-number generator (see :func:`order_rng`) so that the result
+        # for an order does not depend on which other orders are fit.
         self.seed = seed
-        self.rng = np.random.default_rng(seed)
         self.ballsize= ballsize
         self.tol = tol
         self.diff_evol_maxiter = diff_evol_maxiter
@@ -2735,25 +2826,27 @@ class Telluric(datamodel.DataContainer):
         # Set the bounds for the telluric optimization
         self.bounds_tell = self.get_bounds_tell()
 
-        # 4) Interpolate the input values onto the fixed telluric wavelength
-        # grid, clip S/N and process inmask
-        if log10_blaze_function is not None:
-            self.flux_arr, self.ivar_arr, self.mask_arr, self.log10_blaze_func_arr \
-                = coadd.interp_spec(self.wave_grid, self.wave_in_arr, self.flux_in_arr,
-                                    self.ivar_in_arr, self.mask_in_arr, log10_blaze_function=self.log10_blaze_func_in_arr,
-                                    sensfunc=self.sensfunc)
-        else:
-            self.flux_arr, self.ivar_arr, self.mask_arr, _ \
-                = coadd.interp_spec(self.wave_grid, self.wave_in_arr, self.flux_in_arr,
-                                    self.ivar_in_arr, self.mask_in_arr,
-                                    sensfunc=self.sensfunc)
-
-        # This is a hack to get an interpolate mask indicating where wavelengths
-        # are good on each order
-        _, _, self.wave_mask_arr, _ = coadd.interp_spec(self.wave_grid, self.wave_in_arr,
-                                                     np.ones_like(self.flux_in_arr),
-                                                     np.ones_like(self.ivar_in_arr),
-                                                     (self.wave_in_arr > 1.0).astype(float))
+        # 4) Prepare the data on its native pixels.  The telluric model is
+        # computed on the (finer) telluric grid and integrated over the native
+        # pixels (see :func:`pixel_integration_matrix`), so the data are never
+        # resampled.
+        self.wave_gpm_arr = self.wave_in_arr > 1.0
+        self.flux_arr = np.array(self.flux_in_arr, dtype=float)
+        self.ivar_arr = np.array(self.ivar_in_arr, dtype=float)
+        self.mask_arr = self.mask_in_arr.astype(bool) & self.wave_gpm_arr
+        self.log10_blaze_func_arr = None if self.log10_blaze_func_in_arr is None \
+                                        else np.array(self.log10_blaze_func_in_arr, dtype=float)
+        if self.sensfunc:
+            # Convert counts to counts per angstrom
+            for iord in range(self.norders):
+                gd = self.wave_gpm_arr[:,iord]
+                if not np.any(gd):
+                    continue
+                delta_wave = wvutils.get_delta_wave(self.wave_in_arr[:,iord], gd)[gd]
+                self.flux_arr[gd,iord] /= delta_wave
+                self.ivar_arr[gd,iord] *= delta_wave**2
+                if self.log10_blaze_func_arr is not None:
+                    self.log10_blaze_func_arr[gd,iord] -= np.log10(delta_wave)
         # Clip the ivar if that is requested (sn_clip = None simply returns the ivar otherwise)
         self.ivar_arr = utils.clip_ivar(self.flux_arr, self.ivar_arr, self.sn_clip,
                                         gpm=self.mask_arr)
@@ -2761,6 +2854,13 @@ class Telluric(datamodel.DataContainer):
         # 5) Loop over orders to initialize object models, and determine index range of fits
         # sort the orders by the strength of their telluric absorption
         self.ind_lower, self.ind_upper = self.get_ind_lower_upper()
+        self.pix_matrix_list = [None]*self.norders
+        for iord in range(self.norders):
+            gd = self.wave_gpm_arr[:,iord]
+            if np.sum(gd) > 1:
+                self.pix_matrix_list[iord] = pixel_integration_matrix(
+                    self.wave_grid[self.ind_lower[iord]:self.ind_upper[iord]+1],
+                    self.wave_in_arr[gd,iord])
         self.srt_order_tell = self.sort_telluric()
         # Loop over the data to:
         #     1) determine the ind_lower, ind_upper for every order/spectrum
@@ -2775,22 +2875,23 @@ class Telluric(datamodel.DataContainer):
                                             len(self.ech_orders) == self.norders else iord
             log.info(f'Initializing object model for order: {_ord}, {counter+1}/{self.norders}'
                       + f' with user supplied function: {self.init_obj_model.__name__}')
-            tellmodel = eval_telluric(self.tell_guess, self.tell_dict,
-                                        ind_lower=self.ind_lower[iord],
-                                        ind_upper=self.ind_upper[iord])
+            if self.pix_matrix_list[iord] is None:
+                log.warning(f'Order {_ord} has fewer than two pixels with valid wavelengths. '
+                            'Skipping.')
+                continue
+            gd = self.wave_gpm_arr[:,iord]
+            tellmodel = self.pix_matrix_list[iord] @ eval_telluric(
+                                self.tell_guess, self.tell_dict, ind_lower=self.ind_lower[iord],
+                                ind_upper=self.ind_upper[iord])
             # TODO This is a pretty ugly way to pass in the blaze function. Particularly since now all the other models
             #  (star, qso, poly) are going to have this parameter set in their obj_params dictionary.
             #  Is there something more elegant that can be done with e.g. functools.partial?
-            obj_params['log10_blaze_func_per_ang'] = \
-                self.log10_blaze_func_arr[self.ind_lower[iord]:self.ind_upper[iord] + 1, iord] \
-                    if log10_blaze_function is not None else None
+            obj_params['log10_blaze_func_per_ang'] = self.log10_blaze_func_arr[gd, iord] \
+                    if self.log10_blaze_func_arr is not None else None
             obj_dict, bounds_obj \
-                    = init_obj_model(obj_params, iord,
-                                     self.wave_grid[self.ind_lower[iord]:self.ind_upper[iord]+1],
-                                     self.flux_arr[self.ind_lower[iord]:self.ind_upper[iord]+1,iord],
-                                     self.ivar_arr[self.ind_lower[iord]:self.ind_upper[iord]+1,iord],
-                                     self.mask_arr[self.ind_lower[iord]:self.ind_upper[iord]+1,iord],
-                                     tellmodel)
+                    = init_obj_model(obj_params, iord, self.wave_in_arr[gd,iord],
+                                     self.flux_arr[gd,iord], self.ivar_arr[gd,iord],
+                                     self.mask_arr[gd,iord], tellmodel)
             # if the init_obj_model failed, we skip this slit/order
             if obj_dict is None:
                 continue
@@ -2799,12 +2900,14 @@ class Telluric(datamodel.DataContainer):
             self.max_ntheta_obj = np.fmax(self.max_ntheta_obj, len(bounds_obj))
             bounds_iord = bounds_obj + self.bounds_tell
             self.bounds_list[iord] = bounds_iord
-            arg_dict_iord = dict(ivar=self.ivar_arr[self.ind_lower[iord]:self.ind_upper[iord]+1,iord],
+            arg_dict_iord = dict(ivar=self.ivar_arr[gd,iord],
                                  tell_dict=self.tell_dict, ind_lower=self.ind_lower[iord],
                                  ind_upper=self.ind_upper[iord],
+                                 pix_matrix=self.pix_matrix_list[iord],
                                  tell_npca=self.tell_npca,
                                  obj_model_func=self.eval_obj_model, obj_dict=obj_dict,
-                                 ballsize=self.ballsize, bounds=bounds_iord, rng=self.rng,
+                                 ballsize=self.ballsize, bounds=bounds_iord,
+                                 rng=self.order_rng(iord),
                                  diff_evol_maxiter=self.diff_evol_maxiter, tol=self.tol,
                                  popsize=self.popsize, recombination=self.recombination,
                                  polish=self.polish, disp=self.disp, debug=debug,
@@ -2859,10 +2962,13 @@ class Telluric(datamodel.DataContainer):
                                             len(self.ech_orders) == self.norders else iord
             log.info(f'Fitting object + telluric model for order: {_ord}, {counter+1}/{self.norders}'
                       + f' with user supplied function: {self.init_obj_model.__name__}')
+            # Reset the random-number generator so that repeated runs are identical
+            self.arg_dict_list[iord]['rng'] = self.order_rng(iord)
+            gd = self.wave_gpm_arr[:,iord]
             self.result_list[iord], ymodel, ivartot, self.outmask_list[iord] \
-                    = fitting.robust_optimize(self.flux_arr[self.ind_lower[iord]:self.ind_upper[iord]+1,iord],
+                    = fitting.robust_optimize(self.flux_arr[gd,iord],
                                               tellfit, self.arg_dict_list[iord],
-                                              inmask=self.mask_arr[self.ind_lower[iord]:self.ind_upper[iord]+1,iord],
+                                              inmask=self.mask_arr[gd,iord],
                                               maxiter=self.maxiter, lower=self.lower,
                                               upper=self.upper, sticky=self.sticky)
             if self.teltype == 'pca':
@@ -2873,9 +2979,8 @@ class Telluric(datamodel.DataContainer):
                 self.theta_tell_list[iord] = self.result_list[iord].x[-(4+3):]
             self.obj_model_list[iord], modelmask \
                     = self.eval_obj_model(self.theta_obj_list[iord], self.obj_dict_list[iord])
-            self.tellmodel_list[iord] = eval_telluric(self.theta_tell_list[iord], self.tell_dict,
-                                                      ind_lower=self.ind_lower[iord],
-                                                      ind_upper=self.ind_upper[iord])
+            self.tellmodel_list[iord] = eval_telluric_pix(self.theta_tell_list[iord],
+                                                          self.arg_dict_list[iord])
             self.assign_output(iord)
             if self.debug:
                 self.show_fit_qa(iord)
@@ -2889,10 +2994,11 @@ class Telluric(datamodel.DataContainer):
 
         """
 
-        wave_now = self.wave_grid[self.ind_lower[iord]:self.ind_upper[iord]+1]
-        flux_now = self.flux_arr[self.ind_lower[iord]:self.ind_upper[iord]+1, iord]
-        sig_now = np.sqrt(utils.inverse(self.ivar_arr[self.ind_lower[iord]:self.ind_upper[iord]+1,iord]))
-        mask_now = self.mask_arr[self.ind_lower[iord]:self.ind_upper[iord]+1, iord]
+        gd = self.wave_gpm_arr[:,iord]
+        wave_now = self.wave_in_arr[gd, iord]
+        flux_now = self.flux_arr[gd, iord]
+        sig_now = np.sqrt(utils.inverse(self.ivar_arr[gd, iord]))
+        mask_now = self.mask_arr[gd, iord]
         model_now = self.tellmodel_list[iord]*self.obj_model_list[iord]
         rejmask = mask_now & np.logical_not(self.outmask_list[iord])
 
@@ -2932,8 +3038,13 @@ class Telluric(datamodel.DataContainer):
             self.model['ECH_ORDERS'] = self.ech_orders
         self.model['IND_LOWER'] = self.ind_lower
         self.model['IND_UPPER'] = self.ind_upper
-        self.model['WAVE_MIN'] = self.wave_grid[self.ind_lower]
-        self.model['WAVE_MAX'] = self.wave_grid[self.ind_upper]
+        # Wavelength range of the native pixels in each order (this is also the
+        # range used to normalize the polynomial object models)
+        for iord in range(self.norders):
+            gd = self.wave_gpm_arr[:,iord]
+            if np.any(gd):
+                self.model['WAVE_MIN'][iord] = self.wave_in_arr[gd,iord].min()
+                self.model['WAVE_MAX'][iord] = self.wave_in_arr[gd,iord].max()
 
     def assign_output(self, iord):
         """
@@ -2946,24 +3057,17 @@ class Telluric(datamodel.DataContainer):
         """
 
         ## TODO Store the outmask with rejected pixels??
-        gdwave = self.wave_in_arr[:,iord] > 1.0
-        wave_in_gd = self.wave_in_arr[gdwave,iord]
-        wave_grid_now = self.wave_grid[self.ind_lower[iord]:self.ind_upper[iord]+1]
-        
+        gdwave = self.wave_gpm_arr[:,iord]
+
         if self.teltype == 'pca':
             ntell = self.tell_npca
         elif self.teltype == 'grid':
             ntell = 4
 
         self.model['WAVE'][iord] = self.wave_in_arr[:,iord]
-        self.model['TELLURIC'][iord][gdwave] \
-                = scipy.interpolate.interp1d(wave_grid_now, self.tellmodel_list[iord],
-                                             kind='linear', bounds_error=False,
-                                             fill_value=0.0)(wave_in_gd)
-        self.model['OBJ_MODEL'][iord][gdwave] \
-                = scipy.interpolate.interp1d(wave_grid_now, self.obj_model_list[iord],
-                                             kind='linear', bounds_error=False,
-                                             fill_value=0.0)(wave_in_gd)
+        # The models are computed directly on the native pixels
+        self.model['TELLURIC'][iord][gdwave] = self.tellmodel_list[iord]
+        self.model['OBJ_MODEL'][iord][gdwave] = self.obj_model_list[iord]
         self.model['TELL_THETA'][iord] = self.theta_tell_list[iord]
         self.model['TELL_PARAM'][iord] = self.theta_tell_list[iord][:ntell]
         self.model['TELL_RESLN'][iord] = self.theta_tell_list[iord][ntell]
@@ -3024,13 +3128,45 @@ class Telluric(datamodel.DataContainer):
                Upper index into the telluric model wave_grid to trim down the telluric model.
 
         """
-        wave_ma = np.ma.MaskedArray(np.tile(self.wave_grid, (self.norders,1)).T,
-                                    mask=np.logical_not(self.wave_mask_arr))
-        # TODO: It would be useful if the upper index is actually the stopping
-        # slice value. That way the slices are [ind_lower:ind_upper] instead of
-        # always having to do [ind_lower:ind_upper+1]. It also means that the
-        # length of the fitted region is just ind_upper-ind_lower.
-        return np.ma.argmin(wave_ma, axis=0), np.ma.argmax(wave_ma, axis=0)
+        # The model grid must cover the boundaries of the native pixels so that
+        # the model can be integrated over each pixel; see
+        # :func:`pixel_integration_matrix`.
+        ind_lower = np.zeros(self.norders, dtype=int)
+        ind_upper = np.zeros(self.norders, dtype=int)
+        for iord in range(self.norders):
+            wave = self.wave_in_arr[self.wave_gpm_arr[:,iord], iord]
+            if wave.size < 2:
+                continue
+            edge_lo = wave[0] - 0.5*(wave[1] - wave[0])
+            edge_hi = wave[-1] + 0.5*(wave[-1] - wave[-2])
+            ind_lower[iord] = np.clip(np.searchsorted(self.wave_grid, edge_lo, side='right') - 1,
+                                      0, self.ngrid - 1)
+            ind_upper[iord] = np.clip(np.searchsorted(self.wave_grid, edge_hi, side='left'),
+                                      0, self.ngrid - 1)
+        return ind_lower, ind_upper
+
+    def order_rng(self, iord):
+        """
+        Return the random-number generator used for the fit to a given order.
+
+        The generator is seeded with both ``seed`` and an identifier for the
+        order (the echelle order number, if available, otherwise the index of
+        the order/slit), so that the result for each order is reproducible and
+        independent of which other orders are fit (e.g., when using
+        ``only_orders``).
+
+        Args:
+            iord (:obj:`int`):
+                Index of the order/slit.
+
+        Returns:
+            `numpy.random.Generator`_: Random-number generator for this order.
+        """
+        if self.seed is None:
+            return np.random.default_rng()
+        key = int(self.ech_orders[iord]) if self.ech_orders is not None \
+                    and len(self.ech_orders) == self.norders else int(iord)
+        return np.random.default_rng([int(self.seed), abs(key)])
 
     ##########################
     ## telluric grid methods #

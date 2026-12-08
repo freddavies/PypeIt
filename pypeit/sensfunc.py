@@ -1036,7 +1036,7 @@ class IRSensFunc(SensFunc):
         self.exptime = self.telluric.exptime
 
         # Instantiate the main output data table
-        self.sens = self.empty_sensfunc_table(self.telluric.norders, self.telluric.wave_grid.size, self.nspec_in,
+        self.sens = self.empty_sensfunc_table(self.telluric.norders, self.telluric.nspec_in, self.nspec_in,
                                               ncoeff=self.telluric.max_ntheta_obj)
 
         # For stupid reasons related to how astropy tables will let me store
@@ -1056,37 +1056,38 @@ class IRSensFunc(SensFunc):
         self.sens['WAVE_MIN'] = self.telluric.model['WAVE_MIN']
         self.sens['WAVE_MAX'] = self.telluric.model['WAVE_MAX']
         self.sens['ECH_ORDERS'] = self.telluric.model['ECH_ORDERS']
-        s = self.telluric.model['IND_LOWER']
-        e = self.telluric.model['IND_UPPER']+1
         self.sens['POLYORDER_VEC'] = self.telluric.model['POLYORDER_VEC']
         for i in range(self.norderdet):
             if self.telluric.obj_dict_list[i] is None:
                 continue
+            # The telluric fit is performed on the native pixels of the
+            # standard-star spectrum, so all quantities below are on those
+            # pixels.
+            gd = self.telluric.wave_gpm_arr[:,i]
+            wave_i = self.telluric.wave_in_arr[gd,i]
             # Compute and assign the zeropint_data from the input data and the
             # best-fit telluric model
-            self.sens['SENS_WAVE'][i,s[i]:e[i]] = self.telluric.wave_grid[s[i]:e[i]]
+            self.sens['SENS_WAVE'][i,gd] = wave_i
             if self.log10_blaze_function is not None:
-                log10_blaze_function_iord = self.telluric.log10_blaze_func_arr[s[i]:e[i],i]
-                self.sens['SENS_LOG10_BLAZE_FUNCTION'][i,s[i]:e[i]] = self.telluric.log10_blaze_func_arr[s[i]:e[i],i]
+                log10_blaze_function_iord = self.telluric.log10_blaze_func_arr[gd,i]
+                self.sens['SENS_LOG10_BLAZE_FUNCTION'][i,gd] = log10_blaze_function_iord
             else:
                 log10_blaze_function_iord = None
-            self.sens['SENS_ZEROPOINT_GPM'][i,s[i]:e[i]] = self.telluric.mask_arr[s[i]:e[i],i]
-            self.sens['SENS_COUNTS_PER_ANG'][i,s[i]:e[i]] = self.telluric.flux_arr[s[i]:e[i],i]
-            N_lam = self.sens['SENS_COUNTS_PER_ANG'][i,s[i]:e[i]] / self.exptime
-            self.sens['SENS_ZEROPOINT'][i,s[i]:e[i]], _ \
-                    = flux_calib.compute_zeropoint(self.sens['SENS_WAVE'][i,s[i]:e[i]], N_lam,
-                                                   self.sens['SENS_ZEROPOINT_GPM'][i,s[i]:e[i]],
+            self.sens['SENS_ZEROPOINT_GPM'][i,gd] = self.telluric.mask_arr[gd,i]
+            self.sens['SENS_COUNTS_PER_ANG'][i,gd] = self.telluric.flux_arr[gd,i]
+            N_lam = self.telluric.flux_arr[gd,i] / self.exptime
+            self.sens['SENS_ZEROPOINT'][i,gd], _ \
+                    = flux_calib.compute_zeropoint(wave_i, N_lam, self.telluric.mask_arr[gd,i],
                                                    self.telluric.obj_dict_list[i]['flam_true'],
                                                    tellmodel=self.telluric.tellmodel_list[i])
             # TODO: func is always 'legendre' because that is what's set by
             # sensfunc_telluric
-            self.sens['SENS_ZEROPOINT_FIT'][i,s[i]:e[i]] \
+            self.sens['SENS_ZEROPOINT_FIT'][i,gd] \
                     = flux_calib.eval_zeropoint(
                 self.sens['SENS_COEFF'][i,:self.sens['POLYORDER_VEC'][i]+2],
-                self.telluric.func, self.sens['SENS_WAVE'][i,s[i]:e[i]],
-                self.sens['WAVE_MIN'][i], self.sens['WAVE_MAX'][i],
+                self.telluric.func, wave_i, self.sens['WAVE_MIN'][i], self.sens['WAVE_MAX'][i],
                 log10_blaze_func_per_ang=log10_blaze_function_iord)
-            self.sens['SENS_ZEROPOINT_FIT_GPM'][i,s[i]:e[i]] = self.telluric.outmask_list[i]
+            self.sens['SENS_ZEROPOINT_FIT_GPM'][i,gd] = self.telluric.outmask_list[i]
 
     def eval_zeropoint(self, wave, iorddet):
         """
@@ -1105,13 +1106,12 @@ class IRSensFunc(SensFunc):
             Zeropoint array evaluated at the input wavelength grid and with the gpm applied.
 
         """
-        s = self.telluric.model['IND_LOWER']
-        e = self.telluric.model['IND_UPPER']+1
         # TODO: Not sure what else to do here
         if self.log10_blaze_function is not None:
+            gd = self.sens['SENS_WAVE'][iorddet] > 1.0
             log10_blaze_function = scipy.interpolate.interp1d(
-                self.sens['SENS_WAVE'][iorddet,s[iorddet]:e[iorddet]],
-                self.sens['SENS_LOG10_BLAZE_FUNCTION'][iorddet,s[iorddet]:e[iorddet]],
+                self.sens['SENS_WAVE'][iorddet,gd],
+                self.sens['SENS_LOG10_BLAZE_FUNCTION'][iorddet,gd],
                 kind='linear', bounds_error=False, fill_value='extrapolate')(wave)
         else:
             log10_blaze_function = None
