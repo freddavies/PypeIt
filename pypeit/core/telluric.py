@@ -656,11 +656,11 @@ def tellfit_shift_scan(theta, flux, thismask, arg_dict, step=None):
     Parameters
     ----------
     theta : :class:`numpy.ndarray`
-        Starting parameter vector; all values except the shift are held fixed.
+        Starting parameter vector.
     flux : :class:`numpy.ndarray`
         The flux of the object being fit.
     thismask : :class:`numpy.ndarray`
-        Good-pixel mask (True=good) selecting the pixels to fit.
+        Good-pixel mask selecting the pixels to fit.
     arg_dict : :obj:`dict`
         Dictionary with the parameters needed to evaluate the telluric and
         object models; see :func:`tellfit`.
@@ -712,13 +712,12 @@ def _tellfit_lsq_resid(x, theta, free, flux, thismask, arg_dict):
         Values of the free parameters.
     theta : :class:`numpy.ndarray`
         Full parameter vector providing the values of the fixed parameters.
-        Not modified.
     free : :class:`numpy.ndarray`
         Indices of the free parameters in ``theta``.
     flux : :class:`numpy.ndarray`
         The flux of the object being fit.
     thismask : :class:`numpy.ndarray`
-        Good-pixel mask (True=good) selecting the pixels to fit.
+        Good-pixel mask selecting the pixels to fit.
     arg_dict : :obj:`dict`
         Dictionary with the parameters needed to evaluate the telluric and
         object models; see :func:`tellfit`.
@@ -2071,26 +2070,7 @@ def qso_telluric(spec1dfile, telgridfile,  pca_file, z_qso, telloutfile, outfile
     sig_corr = np.sqrt(utils.inverse(ivar_corr))
 
     if show:
-        # TODO: This should get moved into a Telluric.show() method.
-        # Median filter
-        med_width = int(flux.size*0.001)
-        flux_med = utils.fast_running_median(flux_corr, med_width)
-        fig = plt.figure(figsize=(12, 8))
-        plt.plot(wave, flux_corr, drawstyle='steps-mid', color='0.7', label='corrected data',
-                 alpha=0.7, zorder=5)
-        plt.plot(wave, flux_med, drawstyle='steps-mid', color='k', label='corrected data',
-                 alpha=0.7, zorder=5)
-        plt.plot(wave, sig_corr, drawstyle='steps-mid', color='r', label='noise', alpha=0.3,
-                 zorder=1)
-        plt.plot(wave, qso_pca_model, color='cornflowerblue', linewidth=1.0, label='PCA model',
-                 zorder=7, alpha=0.7)
-        plt.plot(wave, qso_pca_model.max()*0.9*telluric, color='magenta', drawstyle='steps-mid',
-                 label='telluric', alpha=0.4)
-        plt.ylim(-0.1*qso_pca_model.max(), 1.5*qso_pca_model.max())
-        plt.legend()
-        plt.xlabel('Wavelength')
-        plt.ylabel('Flux')
-        plt.show()
+        show_tellfit(wave,flux,ivar,mask,telluric,qso_pca_model,obj_type='qso',do_median=True)
 
     # save the telluric corrected spectrum
     save_coadd1d_tofits(outfile, wave, flux_corr, ivar_corr, mask_corr, wave_grid_mid=wave_grid_mid,
@@ -2185,27 +2165,8 @@ def star_telluric(spec1dfile, telgridfile, telloutfile, outfile, star_type=None,
     sig_corr = np.sqrt(utils.inverse(ivar_corr))
 
     if show:
-        # TODO: This should get moved into a Telluric.show() method.
-        # Median filter
-        fig = plt.figure(figsize=(12, 8))
-        plt.plot(wave, flux_corr*mask_corr, drawstyle='steps-mid', color='k',
-                 label='corrected data', alpha=0.7, zorder=5)
-        plt.plot(wave, flux*mask_corr, drawstyle='steps-mid', color='0.7',
-                 label='uncorrected data', alpha=0.7, zorder=3)
-        plt.plot(wave, sig_corr*mask_corr, drawstyle='steps-mid', color='r', label='noise',
-                 alpha=0.3, zorder=1)
-        plt.plot(wave, star_model, color='cornflowerblue', linewidth=1.0,
-                 label='poly scaled star model', zorder=7, alpha=0.7)
-        plt.plot(std_spec.wave, std_spec.flux, color='green', linewidth=1.0,
-                 label='original star model', zorder=8, alpha=0.7)
-        plt.plot(wave, star_model.max()*0.9*telluric, color='magenta', drawstyle='steps-mid',
-                 label='telluric', alpha=0.4)
-        plt.ylim(-np.median(sig_corr[mask_corr]).max(), 1.5*star_model.max())
-        plt.xlim(wave[wave > 1.0].min(), wave[wave > 1.0].max())
-        plt.legend()
-        plt.xlabel('Wavelength')
-        plt.ylabel('Flux')
-        plt.show()
+        show_tellfit(wave,flux,ivar,mask,telluric,star_model,obj_type='star',
+                     orig_wave=std_spec.wave,orig_model=std_spec.flux)
 
     # save the telluric corrected spectrum
     save_coadd1d_tofits(outfile, wave, flux_corr, ivar_corr, mask_corr, wave_grid_mid=wave_grid_mid,
@@ -2288,25 +2249,7 @@ def poly_telluric(spec1dfile, telgridfile, telloutfile, outfile, z_obj=0.0, func
     sig_corr = np.sqrt(utils.inverse(ivar_corr))
 
     if show:
-        # TODO: This should get moved into a Telluric.show() method.
-        # Median filter
-        fig = plt.figure(figsize=(12, 8))
-        plt.plot(wave, flux_corr*mask_corr, drawstyle='steps-mid', color='k',
-                 label='corrected data', alpha=0.8, zorder=5)
-        plt.plot(wave, flux*mask_corr, drawstyle='steps-mid', color='0.7',
-                 label='uncorrected data', alpha=0.5, zorder=3)
-        plt.plot(wave, sig_corr*mask_corr, drawstyle='steps-mid', color='b', label='noise',
-                 alpha=0.3, zorder=1)
-        #plt.plot(wave, poly_model, color='cornflowerblue', linewidth=1.0,
-        #         label='polynomial model', zorder=7, alpha=0.7)
-        plt.plot(wave, poly_model[mask_corr].max()*0.9*telluric, color='magenta',
-                 drawstyle='steps-mid', label='telluric', alpha=0.3)
-        plt.ylim(-np.median(sig_corr[mask_corr]).max(), 1.5*flux_corr[mask_corr].max())
-        plt.xlim(wave[mask_corr].min(), wave[mask_corr].max())
-        plt.legend()
-        plt.xlabel('Wavelength')
-        plt.ylabel('Flux')
-        plt.show()
+        show_tellfit(wave,flux,ivar,mask,telluric,poly_model,obj_type='poly')
 
     # save the telluric corrected spectrum
     save_coadd1d_tofits(outfile, wave, flux_corr, ivar_corr, mask_corr, wave_grid_mid=wave_grid_mid,
@@ -2314,6 +2257,76 @@ def poly_telluric(spec1dfile, telgridfile, telloutfile, outfile, z_obj=0.0, func
                         header=header, ex_value='OPT', overwrite=True)
 
     return TelObj
+
+
+def show_tellfit(wave, flux, ivar, gpm, telluric, obj_model, obj_type,
+                 orig_wave=None, orig_model=None, do_median=False):
+    r"""
+    Centralized function to plot the tellfit QA.
+    
+    Args:
+        wave (`numpy.ndarray`_):
+            Wavelength array
+        flux (`numpy.ndarray`_):
+            Flux array
+        ivar (`numpy.ndarray`_):
+            Inverse variance array
+        gpm (`numpy.ndarray`_):
+            Good pixel mask array
+        telluric (`numpy.ndarray`_):
+            Fitted telluric absorption array
+        obj_model (`numpy.ndarray`_):
+            Fitted object model flux array
+        obj_type (:obj:`str`):
+            Type of object model. poly, star, or qso
+        orig_wave (`numpy.ndarray`_, optional):
+            Original model wavelength array without polynomial rescaling.
+            Used for obj_type = 'star'
+        orig_model (`numpy.ndarray`_, optional):
+            Original model flux array without polynomial rescaling.
+            Used for obj_type = 'star'
+    """
+    
+    # Compute the corrected spectrum
+    flux_corr = flux*utils.inverse(telluric)
+    ivar_corr = (telluric > 0.0) * ivar * telluric * telluric
+    mask_corr = (telluric > 0.0) * gpm
+    sig_corr = np.sqrt(utils.inverse(ivar_corr))
+    
+    # Sometimes there are stray bad wavelengths, trim them for the plot
+    mask = gpm & (wave > 1.0)
+    
+    # Median filter the spectrum to get a better look
+    if do_median:
+        med_width = int(flux.size*0.001)
+        flux_corr = utils.fast_running_median(flux_corr, med_width)
+    
+    fig = plt.figure(figsize=(12, 8))
+    plt.plot(wave[mask], (flux_corr*mask_corr)[mask], drawstyle='steps-mid', color='k',
+             label='corrected data', alpha=0.8, zorder=5)
+    plt.plot(wave[mask], (flux*mask_corr)[mask], drawstyle='steps-mid', color='0.7',
+             label='uncorrected data', alpha=0.5, zorder=3)
+    plt.plot(wave[mask], (sig_corr*mask_corr)[mask], drawstyle='steps-mid', color='b',
+             label='noise', alpha=0.3, zorder=1)
+    if orig_model is not None:
+        plt.plot(wave, obj_model, color='cornflowerblue', linewidth=1.0,
+                 label='poly scaled '+obj_type+' model', zorder=7, alpha=0.7)
+        plt.plot(orig_wave, orig_flux, color='green', linewidth=1.0,
+                 label='original '+obj_type+' model', zorder=8, alpha=0.7)
+    else:
+        plt.plot(wave[mask], obj_model[mask], color='cornflowerblue', linewidth=1.0,
+                label=obj_type+' model', zorder=7, alpha=0.7)
+    plt.plot(wave[mask], obj_model[mask_corr].max()*0.9*telluric[mask],
+             color='magenta', drawstyle='steps-mid', label='telluric', alpha=0.3)
+             
+    mask_ulim = (sig_corr < np.median(sig_corr)) & mask_corr
+    plt.ylim(-np.median(sig_corr[mask_corr]), 1.5*flux[mask_ulim].max())
+    plt.xlim(wave[mask&mask_corr].min(), wave[mask&mask_corr].max())
+    plt.legend()
+    plt.xlabel('Wavelength')
+    plt.ylabel('Flux')
+    plt.show()
+
 
 
 
