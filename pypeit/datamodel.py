@@ -549,6 +549,16 @@ class DataContainer:
     model changes during development.
     """
 
+    compatible_versions = ()
+    """
+    Older versions of the datamodel that the class can still read.
+
+    Files written with these versions pass the version check; see
+    :func:`confirm_version`.  A derived class that defines this must be able to
+    use the data in those files, where any datamodel elements that were added
+    later are None.
+    """
+
     hdu_prefix = None
     """
     If set, all HDUs generated for this DataContainer will have this
@@ -860,6 +870,22 @@ class DataContainer:
         return is_exact or name in [c.__name__ for c in cls.__subclasses__()]
 
     @classmethod
+    def confirm_version(cls, version):
+        """
+        Confirm that the calling class can read data written with the provided
+        version of its datamodel.
+
+        Args:
+            version (:obj:`str`):
+                The version of the datamodel to check.
+
+        Returns:
+            :obj:`bool`: True for the current version (:attr:`version`) and any
+            version in :attr:`compatible_versions`.
+        """
+        return version == cls.version or version in cls.compatible_versions
+
+    @classmethod
     def _parse(cls, hdu, ext=None, ext_pseudo=None, transpose_table_arrays=False, 
                hdu_prefix=None, allow_subclasses=False):
         """
@@ -1045,7 +1071,7 @@ class DataContainer:
                 # Parse Image or Table data
                 dm_type_passed &= cls.confirm_class(_hdu[hduindx].header['DMODCLS'],
                                                     allow_subclasses=allow_subclasses)
-                dm_version_passed &= _hdu[hduindx].header['DMODVER'] == cls.version
+                dm_version_passed &= cls.confirm_version(_hdu[hduindx].header['DMODVER'])
                 # Grab it
                 _d[e] = _hdu[hduindx].data if isinstance(_hdu[hduindx], fits.ImageHDU) \
                     else Table.read(_hdu[hduindx]).copy()
@@ -1063,7 +1089,7 @@ class DataContainer:
                 parsed_hdus += [e if _hdu[e].name == '' else _hdu[e].name]
                 dm_type_passed &= cls.confirm_class(_hdu[e].header['DMODCLS'],
                                                     allow_subclasses=allow_subclasses)
-                dm_version_passed &= _hdu[e].header['DMODVER'] == cls.version
+                dm_version_passed &= cls.confirm_version(_hdu[e].header['DMODVER'])
                 for key in keys[indx]:
                     if key in _d.keys() and _d[key] is not None:
                         continue
@@ -1082,7 +1108,7 @@ class DataContainer:
                 # Datamodel checking
                 dm_type_passed &= cls.confirm_class(_hdu[e].header['DMODCLS'],
                                                     allow_subclasses=allow_subclasses)
-                dm_version_passed &= _hdu[e].header['DMODVER'] == cls.version
+                dm_version_passed &= cls.confirm_version(_hdu[e].header['DMODVER'])
                 # If the length of the table is 1, assume the table
                 # data had to be saved as a single row because of shape
                 # differences.

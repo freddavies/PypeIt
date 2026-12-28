@@ -355,7 +355,12 @@ def test_check_calib_versions(tmp_path):
 
 def test_check_calib_versions_current(tmp_path):
     from pypeit.slittrace import SlitTraceSet
+    from pypeit.wavetilts import WaveTilts
     _write_calib_header(tmp_path / 'Slits_A_0_DET01.fits', 'SlitTraceSet', SlitTraceSet.version)
+    # Older version that can still be read
+    _write_calib_header(
+        tmp_path / 'Tilts_A_0_DET01.fits', 'WaveTilts', WaveTilts.compatible_versions[0]
+    )
     assert calib_utils.check_calib_versions(str(tmp_path)) == []
     assert calib_utils.check_calib_versions(str(tmp_path / 'missing')) == []
 

@@ -898,7 +898,7 @@ def fit_tilts(trc_tilt_dict, thismask, slit_cen, spat_order=3, spec_order=4, max
     # log.info("RMS/FWHM: {}".format(rms_real/fwhm))
 
 
-def fit2tilts(shape, coeff2, func2d, slit_cen, slit_mask=None):
+def fit2tilts(shape, coeff2, func2d, spat_shift=None, slit_mask=None, slit_cen=None):
     """
     Evaluate the wavelength tilt model.
 
@@ -916,15 +916,19 @@ def fit2tilts(shape, coeff2, func2d, slit_cen, slit_mask=None):
         Coefficients of the 2D fit to the tilts; see :func:`fit_tilts`.
     func2d : str
         the 2d function used to fit the tilts
-    slit_cen : :class:`numpy.ndarray`
-        Spatial pixel of the slit center at each spectral pixel of the image.
-        The tilts are a function of the spatial offset from the slit center, so
-        this must be the same trace as used by :func:`fit_tilts`, shifted by
-        the spatial flexure between the two images.
+    spat_shift : float, optional
+        Spatial shift to be added to image pixels before evaluation.
+        If you are accounting for flexure, then you probably wish to
+        input -1*flexure_shift into this parameter.
     slit_mask : `numpy.ndarray`_, bool, optional
         Boolean mask with the same shape as the image.  If provided,
         tilts are evaluated only where ``slit_mask`` is ``True`` and
         the returned image is zero elsewhere.
+    slit_cen : :class:`numpy.ndarray`, optional
+        Spatial pixel of the slit center at each spectral pixel, as used by
+        :func:`fit_tilts`; i.e., without ``spat_shift``.  If None, the tilts are
+        a function of the detector column instead of the offset from the slit
+        center, as fit by previous versions of PypeIt.
 
     Returns
     -------
@@ -933,8 +937,9 @@ def fit2tilts(shape, coeff2, func2d, slit_cen, slit_mask=None):
         image. This output is used in the pipeline.
 
     """
+    _spat_shift = 0. if spat_shift is None else spat_shift
     nspec, nspat = shape
-    if slit_cen.shape != (nspec,):
+    if slit_cen is not None and slit_cen.shape != (nspec,):
         raise PypeItError(
             f'The slit center has shape {slit_cen.shape}, but the image has {nspec} spectral '
             'pixels.'
@@ -942,8 +947,10 @@ def fit2tilts(shape, coeff2, func2d, slit_cen, slit_mask=None):
     xnspecmin1 = float(nspec - 1)
     xnspatmin1 = float(nspat - 1)
 
+    # NOTE: The offset from the slit center can be negative
     pypeitFit = fitting.PypeItFit(fitc=coeff2, minx=0.0, maxx=1.0,
-                                  minx2=-1.0, maxx2=1.0, func=func2d)
+                                  minx2=0.0 if slit_cen is None else -1.0, maxx2=1.0,
+                                  func=func2d)
 
     if slit_mask is None:
         spat_pix, spec_pix = map(
@@ -952,13 +959,14 @@ def fit2tilts(shape, coeff2, func2d, slit_cen, slit_mask=None):
     else:
         spec_pix, spat_pix = np.where(slit_mask)
 
-    tilts_vals = pypeitFit.eval(
-        spec_pix / xnspecmin1, x2=(spat_pix - slit_cen[spec_pix]) / xnspatmin1
-    )
+    spat = spat_pix + _spat_shift
+    if slit_cen is not None:
+        spat = spat - slit_cen[spec_pix]
+    tilts_vals = pypeitFit.eval(spec_pix / xnspecmin1, x2=spat / xnspatmin1)
     tilts_vals = np.fmax(np.fmin(tilts_vals, 1.2), -0.2)
     tilts = np.zeros(shape, dtype=float)
     tilts[(spec_pix,spat_pix)] = tilts_vals
-    del tilts_vals, spec_pix, spat_pix
+    del tilts_vals, spec_pix, spat_pix, spat
 
     return tilts
 

@@ -13,11 +13,6 @@ Breaking Changes
   its plugins directly, so they no longer need to be registered with ``ginga``.
 - The ``--mpl`` options of ``pypeit_chk_edges`` and ``pypeit_chk_tilts`` have
   been removed, because showing the data in ``ginga`` is now about as fast.
-- ``Tilts`` calibration files written by previous versions of PypeIt cannot be
-  used.  The wavelength tilts are now a function of the spatial offset from the
-  slit center, which is saved in the new ``slit_cen`` element of the
-  :class:`~pypeit.wavetilts.WaveTilts` datamodel (version 1.3.0).  The tilts
-  must be remade, even when skipping the datamodel version check.
 
 
 Documentation Updates
@@ -84,6 +79,9 @@ Functionality/Performance Improvements and Additions
   The ``[calibrations][[tilts]] minmax_extrap`` parameter still sets how far
   the higher-order fit is used, but its default is now ``0, 0``; see
   :ref:`tilts_extrapolation`.
+- ``Tilts`` calibration files written by PypeIt 3.0 can still be used, but the
+  improvements of the fit (see above and the bug fixes below) only apply to new
+  files.  To benefit from them, remove the old files and rerun the calibrations.
 
 
 Instrument-specific Updates
@@ -140,6 +138,13 @@ Under-the-hood Improvements
   provide archived order widths for orders inserted by
   ``[calibrations][[slitedges]] add_missed_orders``; currently only Keck/ESI
   does.
+- The fit saved by :class:`~pypeit.wavetilts.WaveTilts` (now version 1.3.0) is
+  a function of the spatial offset from the slit center, which is saved in the
+  new ``slit_cen`` element.  Without this element, it is a function of the
+  detector column, as in previous versions.
+- Classes based on :class:`~pypeit.datamodel.DataContainer` can now list older
+  versions of their datamodel that they can still read, using the
+  ``compatible_versions`` attribute.
 - Added the ``PypeItRemote`` ginga plugin and ``pypeit.display.remote``, which
   connect the PypeIt viewer and the scripts through a local port.
 - ``EdgeTraceSet``, ``FlatImages``, ``WaveTilts`` and ``ScatteredLight`` have

@@ -70,6 +70,9 @@ class WaveTilts(calibframe.CalibFrame):
     """
     version = '1.3.0'
 
+    # Files written with version 1.2.0 do not have slit_cen; see slit_tilts.
+    compatible_versions = ('1.2.0',)
+
     # Calibration frame attributes
     calib_type = 'Tilts'
     calib_file_format = 'fits'
@@ -107,7 +110,8 @@ class WaveTilts(calibframe.CalibFrame):
                                   descr='Spatial pixel of the center of each slit used to fit the '
                                         'tilts, without the flexure shift (nspec, nslit).  The '
                                         'tilts are a function of the spatial offset from this '
-                                        'position.')
+                                        'position.  If None, i.e. for files written with version '
+                                        '1.2.0, they are a function of the detector column.')
                  }
 
     def __init__(self, coeffs, nslit, spat_id, spat_order, spec_order, func2d, bpmtilts=None,
@@ -136,6 +140,32 @@ class WaveTilts(calibframe.CalibFrame):
         _d[0]['TILTS'].pop('tilt_traces')
         # add the table as a separate extension
         return [_d[0], {'tilt_traces': tab_detached}]
+
+    @classmethod
+    def from_hdu(cls, hdu, chk_version=True, **kwargs):
+        """
+        Instantiate the object from an HDU extension.
+
+        This is the same as the base-class method, except that it issues a
+        warning if the tilts were fit by a previous version of PypeIt.
+
+        Args:
+            hdu (`astropy.io.fits.HDUList`_, `astropy.io.fits.BinTableHDU`_):
+                The HDU(s) with the data to use for instantiation.
+            chk_version (:obj:`bool`, optional):
+                If True, raise an error if the datamodel version or
+                type check failed. If False, throw a warning only.
+            **kwargs:
+                Passed directly to :func:`~pypeit.datamodel.DataContainer._parse`.
+        """
+        self = super().from_hdu(hdu, chk_version=chk_version, **kwargs)
+        if self.slit_cen is None:
+            log.warning(
+                'These wavelength tilts were fit by a previous version of PypeIt.  They can be '
+                'less accurate away from the slit center, in particular for curved slits.  To '
+                'improve them, remove the Tilts file and rerun the calibrations.'
+            )
+        return self
 
     def is_synced(self, slits):
         """
@@ -210,17 +240,18 @@ class WaveTilts(calibframe.CalibFrame):
             :class:`numpy.ndarray`: Image with the tilts, which are 0 for the
             pixels that are not selected by ``slit_mask``.
         """
-        if self.slit_cen is None:
-            raise PypeItError(
-                'The wavelength tilts do not include the slit centers.  They were probably '
-                'created with an older version of PypeIt.  Remove the Tilts calibration files '
-                'and rerun the calibrations.'
-            )
-        _flexure = 0. if flexure is None else flexure
+        spat_shift = 0. if flexure is None else -flexure
+        slit_cen = None
+        if self.slit_cen is not None:
+            slit_cen = self.slit_cen[:,slit_idx]
+        elif self.spat_flexure is not None:
+            # The fit is a function of the column of the tilt image, which is
+            # also shifted relative to the traced slits
+            spat_shift += self.spat_flexure
         coeffs = self.coeffs[:self.spec_order[slit_idx]+1,:self.spat_order[slit_idx]+1,slit_idx]
         return tracewave.fit2tilts(
-            slit_mask.shape, coeffs, self.func2d, self.slit_cen[:,slit_idx] + _flexure,
-            slit_mask=slit_mask
+            slit_mask.shape, coeffs, self.func2d, spat_shift=spat_shift, slit_mask=slit_mask,
+            slit_cen=slit_cen
         )
 
     def spatid_to_zero(self, spat_id):
@@ -307,12 +338,7 @@ class WaveTilts(calibframe.CalibFrame):
             wv_calib_name = wavecalib.WaveCalib.construct_file_name(
                 self.calib_key, calib_dir=_calib_dir
             )
-            if self.slit_cen is None:
-                log.warning(
-                    'The tilts were created with an older version of PypeIt.  Could not build '
-                    'the wavelength image to show with the tilts image.'
-                )
-            elif Path(wv_calib_name).absolute().exists():
+            if Path(wv_calib_name).absolute().exists():
                 wv_calib = wavecalib.WaveCalib.from_file(wv_calib_name, chk_version=chk_version)
                 tilts = self.fit2tiltimg(slitmask, flexure=self.spat_flexure)
                 waveimg = wv_calib.build_waveimg(tilts, slits, spat_flexure=self.spat_flexure)
@@ -948,8 +974,8 @@ class BuildWaveTilts:
             thismask_science = self.slitmask_science == slit_spat
             self.tilts = tracewave.fit2tilts(self.slitmask_science.shape, coeff_out,
                                              self.par['func2d'],
-                                             self.slitcen_science[:,slit_idx],
-                                             slit_mask=thismask_science)
+                                             slit_mask=thismask_science,
+                                             slit_cen=self.slitcen_science[:,slit_idx])
             # Check that the tilts image has values that span a reasonable range.
             # Tilts are normalized by (nspec - 1), so a slit/order that covers
             # the full spectral direction has an expected within-slit range of 1.

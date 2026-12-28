@@ -16,6 +16,7 @@ import numpy as np
 
 from astropy.table import Table
 
+from pypeit import PypeItDataModelError
 from pypeit.datamodel import DataContainer
 from pypeit.io import fits_open
 
@@ -358,6 +359,27 @@ def test_image():
     hdu = img.to_hdu(add_primary=True)
     _img = ImageContainer.from_hdu(hdu)
     assert _img.img1_key is None, 'Bad read'
+
+
+@pytest.mark.parametrize(
+    'data',
+    [BasicContainer(np.arange(10.), 'meta', np.arange(6.).reshape(3,2)),
+     ImageContainer(np.arange(100.).reshape(10,10), np.arange(25).reshape(5,5), img1_key='meta')]
+)
+def test_compatible_versions(monkeypatch, data):
+    # The data are in table columns, image extensions and header cards
+    hdu = data.to_hdu(add_primary=True)
+    cls = data.__class__
+    monkeypatch.setattr(cls, 'version', '1.2.0')
+    with pytest.raises(PypeItDataModelError):
+        cls.from_hdu(hdu)
+    monkeypatch.setattr(cls, 'compatible_versions', ('1.1.0',))
+    with pytest.raises(PypeItDataModelError):
+        cls.from_hdu(hdu)
+    monkeypatch.setattr(cls, 'compatible_versions', ('1.0.0', '1.1.0'))
+    _data = cls.from_hdu(hdu)
+    for key in data.keys():
+        assert np.array_equal(data[key], _data[key]), f'Bad read of {key}'
 
 
 def test_table():

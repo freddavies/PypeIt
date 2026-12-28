@@ -206,11 +206,11 @@ def recommend_calibrations(spec_name: str, raw_path: str, cal_root: str, logger)
 
 
 def check_calib_versions(cal_path: str, prefixes: List[str] = None) -> List[Dict[str, str]]:
-    """Find calibration files written with a different datamodel version
-    than the one used by the running version of PypeIt.
+    """Find calibration files written with a datamodel version that the
+    running version of PypeIt cannot read.
 
-    Only the FITS headers are read.  Files whose versions differ cannot be
-    loaded; PypeIt raises a ``PypeItDataModelError`` when it tries.
+    Only the FITS headers are read.  PypeIt raises a ``PypeItDataModelError``
+    when it tries to load these files.
 
     Parameters
     ----------
@@ -243,7 +243,7 @@ def check_calib_versions(cal_path: str, prefixes: List[str] = None) -> List[Dict
             except Exception:
                 continue
             for file_version in sorted(file_versions):
-                if file_version != cls.version:
+                if not cls.confirm_version(file_version):
                     mismatches += [dict(file=path.name, cls=cls.__name__,
                                         file_version=str(file_version),
                                         code_version=cls.version,

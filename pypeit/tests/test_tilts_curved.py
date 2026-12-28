@@ -223,11 +223,6 @@ def test_slit_center(tmp_path):
     assert np.allclose(tilts.slit_cen, slits.center), \
         'The slit centers should not include the flexure of the tilt image'
 
-    slitmask = slits.slit_img(initial=True)
     with pytest.raises(PypeItError):
         # Image with the wrong number of spectral pixels
-        tilts.fit2tiltimg(slitmask[1:])
-    # Tilts from an older version of PypeIt
-    tilts.slit_cen = None
-    with pytest.raises(PypeItError):
-        tilts.fit2tiltimg(slitmask)
+        tilts.fit2tiltimg(slits.slit_img(initial=True)[1:])

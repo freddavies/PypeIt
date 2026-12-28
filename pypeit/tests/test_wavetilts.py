@@ -4,7 +4,9 @@ Requires files in Development suite and an Environmental variable
 """
 from pathlib import Path
 
+from astropy.io import fits
 import numpy as np
+import pytest
 
 from pypeit.tests.tstutils import data_output_path
 from pypeit import PypeItDataModelError
@@ -89,6 +91,43 @@ def test_fit2tiltimg_negative_spat_id():
     assert np.unique(tilts[pos]).size > 1, 'Positive-spat_id slit was not filled'
     # Off-slit pixels remain zero.
     assert np.all(tilts[slitmask == -1] == 0.), 'Off-slit pixels should be zero'
+
+
+def test_previous_version(tmp_path):
+    """
+    Files written with version 1.2.0 of the datamodel do not have the slit
+    centers.  Their fit is a function of the column of the tilt image.
+    """
+    nspec, nspat = 100, 40
+    tilt_flexure = 2.
+    slope = 0.1
+    # The tilts are the sum of the normalized row and slope * normalized column
+    coeffs = np.array([[0.5 + slope / 2, slope / 2], [0.5, 0.]])[:,:,None]
+    tilts = wavetilts.WaveTilts(
+        coeffs, 1, np.array([20]), np.array([1]), np.array([1]), 'legendre2d',
+        spat_flexure=tilt_flexure
+    )
+    tilts.set_paths(str(tmp_path), 'A', '1', 'DET01')
+    tilts.to_file()
+    ofile = tilts.get_path()
+
+    fits.setval(ofile, 'DMODVER', value='1.2.0', ext=1)
+    tilts = wavetilts.WaveTilts.from_file(ofile)
+    assert tilts.slit_cen is None, 'The slit centers should not be available'
+    slitmask = np.full((nspec, nspat), -1, dtype=int)
+    slitmask[:,10:31] = 20
+    spec, spat = np.where(slitmask != -1)
+    for flexure in [None, tilt_flexure, -3.]:
+        # Column of the tilt image with the same position in the slit
+        col = spat - (0. if flexure is None else flexure) + tilt_flexure
+        assert np.allclose(
+            tilts.fit2tiltimg(slitmask, flexure=flexure)[spec,spat],
+            spec / (nspec - 1) + slope * col / (nspat - 1)
+        ), 'The tilts should be a function of the detector column'
+
+    fits.setval(ofile, 'DMODVER', value='1.1.0', ext=1)
+    with pytest.raises(PypeItDataModelError):
+        wavetilts.WaveTilts.from_file(ofile)
 
 
 def test_ginga_products(tmp_path, monkeypatch):
