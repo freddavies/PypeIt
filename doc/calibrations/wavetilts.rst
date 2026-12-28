@@ -23,9 +23,14 @@ Here is the code flow:
 
         ii.  Fit the individual arc lines
 
-        iii.  2D Fit to the offset from pixcen
+        iii. Fit the spectral offset of the lines from their position at the
+             slit center, as a 2D function of that position and of the spatial
+             offset from the slit center
 
-        iv. Save
+        iv.  Invert this function with a second 2D fit, which gives the tilt of
+             each pixel
+
+        v.   Save
 
 .. TODO: WE SHOULD CONSIDER ADDING SOME OF THESE NOTEBOOKS DIRECTLY TO THE DOCS
 .. USING NBSPHINX: https://nbsphinx.readthedocs.io/
@@ -75,4 +80,23 @@ higher, e.g.:
     [calibrations]
         [[tilts]]
             spat_order = 4
+
+.. _tilts_extrapolation:
+
+Extrapolation
+-------------
+
+Below the first and above the last traced line of a slit/order, the 2D fit is
+not constrained by the data and can diverge.  There, the tilts are extrapolated
+with a fit to the same lines that is linear in the spectral direction.  It is
+still better to trace lines over the full spectral range; see `Threshold`_.
+
+To use the 2D fit over some range beyond the lines, provide the number of
+spectral pixels below the first and above the last line, e.g.:
+
+.. code-block:: ini
+
+    [calibrations]
+        [[tilts]]
+            minmax_extrap = 50, 100
 

@@ -13,6 +13,11 @@ Breaking Changes
   its plugins directly, so they no longer need to be registered with ``ginga``.
 - The ``--mpl`` options of ``pypeit_chk_edges`` and ``pypeit_chk_tilts`` have
   been removed, because showing the data in ``ginga`` is now about as fast.
+- ``Tilts`` calibration files written by previous versions of PypeIt cannot be
+  used.  The wavelength tilts are now a function of the spatial offset from the
+  slit center, which is saved in the new ``slit_cen`` element of the
+  :class:`~pypeit.wavetilts.WaveTilts` datamodel (version 1.3.0).  The tilts
+  must be remade, even when skipping the datamodel version check.
 
 
 Documentation Updates
@@ -72,6 +77,13 @@ Functionality/Performance Improvements and Additions
 - The debugging displays of the reduction now label the slits with their slit
   IDs (or order numbers for echelle spectrographs), instead of numbering them
   from 0.
+- Below the first and above the last traced line of each slit, the wavelength
+  tilts are now extrapolated with a fit that is linear in the spectral
+  direction.  Previously, the higher-order fit was used up to 150 pixels below
+  and 1000 pixels above the lines, and the tilts were set to zero beyond that.
+  The ``[calibrations][[tilts]] minmax_extrap`` parameter still sets how far
+  the higher-order fit is used, but its default is now ``0, 0``; see
+  :ref:`tilts_extrapolation`.
 
 
 Instrument-specific Updates
@@ -116,6 +128,8 @@ Testing
   shifted relative to the nominal positions.
 - Added tests for the PypeIt viewer, its overlays and panels, and its
   communication with the scripts.
+- Added tests of the wavelength tilts using a synthetic, curved echelle order,
+  including its extrapolation beyond the arc lines and the spatial flexure.
 
 
 Under-the-hood Improvements
@@ -184,4 +198,15 @@ Bug Fixes
   illumination profile (e.g., JWST/NIRSpec).
 - ``pypeit_chk_tilts`` failed if the Slits file was written by a previous
   version of PypeIt.  It now shows the tilts without the slits.
+- Improved the wavelength tilts of curved slits, such as echelle orders.  They
+  are now fit as a function of the spatial offset from the slit center, instead
+  of the detector column, and the pixels far from the traced lines now have a
+  low weight in this fit, as was intended.  Previously, the wavelengths away
+  from the slit center could be wrong by up to a few tenths of a pixel, and by
+  more than a pixel beyond the first and last traced lines.
+- The spatial flexure is now applied to the wavelength tilts in the right
+  direction.  Previously, the tilts were off by twice the flexure shift times
+  the slope of the lines.  This affects reductions with
+  ``spat_flexure_correct = True`` (the default for Keck/LRIS, P200/NGPS and
+  LBT/LUCI) or with a ``shift`` in the PypeIt file.
 

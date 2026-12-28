@@ -76,7 +76,7 @@ Here is what you hope to see in this QA:
  - The black points span across the full detector
 
 On the last point, if only a smaller portion of the detector
-is covered, the code is extrapolating.
+is covered, the code is extrapolating; see :ref:`tilts_extrapolation`.
 Indeed, the example above only shows
 outputs down to ~480 Spectral Pixel, which is not ideal.
 Of course, this will be the case for spectrographs
