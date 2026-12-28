@@ -68,7 +68,7 @@ class WaveTilts(calibframe.CalibFrame):
     included in the output.
 
     """
-    version = '1.2.0'
+    version = '1.3.0'
 
     # Calibration frame attributes
     calib_type = 'Tilts'
@@ -102,12 +102,17 @@ class WaveTilts(calibframe.CalibFrame):
                                                           'find Tiltimg file when running pypeit_chk_tilts()'),
                  'tilt_traces': dict(otype=table.Table, descr='Table with the positions of the '
                                                               'traced and fitted tilts for all the slits. '
-                                                              'see :func:`~pypeit.wavetilts.BuildWaveTilts.make_tbl_tilt_traces` for more details. ')
+                                                              'see :func:`~pypeit.wavetilts.BuildWaveTilts.make_tbl_tilt_traces` for more details. '),
+                 'slit_cen': dict(otype=np.ndarray, atype=np.floating,
+                                  descr='Spatial pixel of the center of each slit used to fit the '
+                                        'tilts, without the flexure shift (nspec, nslit).  The '
+                                        'tilts are a function of the spatial offset from this '
+                                        'position.')
                  }
 
     def __init__(self, coeffs, nslit, spat_id, spat_order, spec_order, func2d, bpmtilts=None,
                  spat_flexure=None, PYP_SPEC=None, slits_filename=None, tiltimg_filename=None,
-                 tilt_traces=None):
+                 tilt_traces=None, slit_cen=None):
 
         # Parse
         args, values = utils.init_arg_values()
@@ -150,22 +155,23 @@ class WaveTilts(calibframe.CalibFrame):
         """
         Generate a tilt image from the fit parameters
 
-        Mainly to allow for flexure
-
         Args:
             slitmask (`numpy.ndarray`_):
-                ??
+                Image with the spatial ID of the slit that each pixel belongs
+                to, and -1 for pixels outside of the slits; see
+                :func:`~pypeit.slittrace.SlitTraceSet.slit_img`.
             flexure (float, optional):
-                Spatial shift of the tilt image onto the desired frame
-                (typically a science image)
+                Spatial flexure of the image for which the tilts are generated,
+                relative to the traced slits.  This must be the same value as
+                used to construct ``slitmask``.  Note that this is *not*
+                relative to the flexure of the tilt image
+                (:attr:`spat_flexure`), which is already accounted for.
 
         Returns:
             `numpy.ndarray`_:  New tilt image
 
         """
         log.info("Generating a tilts image from the fit parameters")
-
-        _flexure = 0. if flexure is None else flexure
 
         final_tilts = np.zeros_like(slitmask, dtype=float)
         # NOTE: -1 is the only off-slit sentinel used by SlitTraceSet.slit_img;
@@ -175,11 +181,8 @@ class WaveTilts(calibframe.CalibFrame):
         # Loop
         for slit_spat in gdslit_spat:
             slit_idx = self.spatid_to_zero(slit_spat)
-            coeff_out = self.coeffs[:self.spec_order[slit_idx]+1,:self.spat_order[slit_idx]+1,slit_idx]
             thismask_science = slitmask == slit_spat
-            _tilts = tracewave.fit2tilts(final_tilts.shape, coeff_out, self.func2d,
-                                         spat_shift=-1*_flexure,
-                                         slit_mask=thismask_science)
+            _tilts = self.slit_tilts(slit_idx, thismask_science, flexure=flexure)
             # Fill
             final_tilts[thismask_science] = _tilts[thismask_science]
 
@@ -188,6 +191,37 @@ class WaveTilts(calibframe.CalibFrame):
             gc.collect(2)        
         # Return
         return final_tilts
+
+    def slit_tilts(self, slit_idx, slit_mask, flexure=None):
+        """
+        Evaluate the tilts of a single slit.
+
+        Args:
+            slit_idx (:obj:`int`):
+                Zero-based index of the slit.
+            slit_mask (:class:`numpy.ndarray`):
+                Boolean image that selects the pixels at which to evaluate the
+                tilts.
+            flexure (:obj:`float`, optional):
+                Spatial flexure of the image for which the tilts are generated,
+                relative to the traced slits; see :func:`fit2tiltimg`.
+
+        Returns:
+            :class:`numpy.ndarray`: Image with the tilts, which are 0 for the
+            pixels that are not selected by ``slit_mask``.
+        """
+        if self.slit_cen is None:
+            raise PypeItError(
+                'The wavelength tilts do not include the slit centers.  They were probably '
+                'created with an older version of PypeIt.  Remove the Tilts calibration files '
+                'and rerun the calibrations.'
+            )
+        _flexure = 0. if flexure is None else flexure
+        coeffs = self.coeffs[:self.spec_order[slit_idx]+1,:self.spat_order[slit_idx]+1,slit_idx]
+        return tracewave.fit2tilts(
+            slit_mask.shape, coeffs, self.func2d, self.slit_cen[:,slit_idx] + _flexure,
+            slit_mask=slit_mask
+        )
 
     def spatid_to_zero(self, spat_id):
         """
@@ -273,7 +307,12 @@ class WaveTilts(calibframe.CalibFrame):
             wv_calib_name = wavecalib.WaveCalib.construct_file_name(
                 self.calib_key, calib_dir=_calib_dir
             )
-            if Path(wv_calib_name).absolute().exists():
+            if self.slit_cen is None:
+                log.warning(
+                    'The tilts were created with an older version of PypeIt.  Could not build '
+                    'the wavelength image to show with the tilts image.'
+                )
+            elif Path(wv_calib_name).absolute().exists():
                 wv_calib = wavecalib.WaveCalib.from_file(wv_calib_name, chk_version=chk_version)
                 tilts = self.fit2tiltimg(slitmask, flexure=self.spat_flexure)
                 waveimg = wv_calib.build_waveimg(tilts, slits, spat_flexure=self.spat_flexure)
@@ -430,7 +469,12 @@ class BuildWaveTilts:
                     else np.ones_like(self.slitmask_science, dtype=bool)
         self.shape_science = self.slitmask_science.shape
         self.shape_tilt = self.mstilt.image.shape
-        self.slitcen = arc.resize_slits2arc(self.shape_tilt, self.shape_science, (all_left+all_right)/2)
+        # Slit centers in the binning of the slits and of the tilt image.  Both
+        # include the flexure of the tilt image.
+        self.slitcen_science = (all_left+all_right)/2
+        self.slitcen = arc.resize_slits2arc(
+            self.shape_tilt, self.shape_science, self.slitcen_science
+        )
         self.slitmask = arc.resize_mask2arc(self.shape_tilt, self.slitmask_science)
         self.gpm = (arc.resize_mask2arc(self.shape_tilt, gpm)) & (self.mstilt.image < self.nonlinear_counts)
     # --------------------------------------------------------------
@@ -904,6 +948,7 @@ class BuildWaveTilts:
             thismask_science = self.slitmask_science == slit_spat
             self.tilts = tracewave.fit2tilts(self.slitmask_science.shape, coeff_out,
                                              self.par['func2d'],
+                                             self.slitcen_science[:,slit_idx],
                                              slit_mask=thismask_science)
             # Check that the tilts image has values that span a reasonable range.
             # Tilts are normalized by (nspec - 1), so a slit/order that covers
@@ -946,12 +991,16 @@ class BuildWaveTilts:
         # grab titimg file_name
         tiltimg_filename = self.mstilt.construct_file_name(self.mstilt.calib_key)
 
+        # The slits were shifted by the flexure of the tilt image
+        _flexure = 0. if self.spat_flexure is None else self.spat_flexure
+
         # Build and return the calibration frame
         tilts = WaveTilts(self.coeffs, self.slits.nslits, self.slits.spat_id, self.spat_order,
                           self.spec_order, self.par['func2d'], bpmtilts=bpmtilts,
                           spat_flexure=self.spat_flexure, PYP_SPEC=self.spectrograph.name,
                           slits_filename=slits_filename, tiltimg_filename=tiltimg_filename,
-                          tilt_traces=self.make_tbl_tilt_traces())
+                          tilt_traces=self.make_tbl_tilt_traces(),
+                          slit_cen=self.slitcen_science - _flexure)
         # Inherit the calibration frame naming from self.mstilt
         # TODO: Should throw an error here if these calibration frame naming
         # elements are not defined by self.mstilts...

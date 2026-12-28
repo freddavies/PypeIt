@@ -35,7 +35,6 @@ from pypeit.display import display
 from pypeit.images import buildimage
 from pypeit.core import extract
 from pypeit.core import flat
-from pypeit.core import tracewave
 from pypeit.core import fitting
 from pypeit.core import parse
 from pypeit.core.mosaic import build_image_mosaic
@@ -1221,13 +1220,9 @@ class FlatField:
                 tilts = np.tile(np.arange(rawflat.shape[0]) / rawflat.shape[0], (rawflat.shape[1], 1)).T
                 spec_coo = tilts * (nspec-1)
             else:
-                # TODO -- JFH Confirm the sign of this shift is correct!
-                _flexure = 0. if self.wavetilts.spat_flexure is None else self.wavetilts.spat_flexure
-                tilts = tracewave.fit2tilts(rawflat.shape,
-                                            self.wavetilts['coeffs'][:,:,slit_idx],
-                                            self.wavetilts['func2d'],
-                                            spat_shift=-1*_flexure,
-                                            slit_mask=onslit_padded)
+                # NOTE: Like onslit_padded, this assumes that there is no flexure
+                # between the flat and the images used to trace the slits.
+                tilts = self.wavetilts.slit_tilts(slit_idx, onslit_padded)
             # Convert the tilt image to an image with the spectral pixel index
             spec_coo = tilts * (nspec-1)
 

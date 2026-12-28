@@ -966,10 +966,8 @@ def extract_det(spectrograph, fitstbl, par,
         slitshift = sciImg.flex_shift
         # get slitmask (same as in extract)
         slitmask = slits.slit_img(flexure=sciImg.spat_flexure, exclude_flag=slits.bitmask.exclude_for_reducing)
-        # get spat_flexure and tilts (same as in extract)
-        _spat_flexure = 0. if sciImg.spat_flexure is None else sciImg.spat_flexure
-        _tilts_spat_flexure = 0. if caliBrate.wavetilts.spat_flexure is None else caliBrate.wavetilts.spat_flexure
-        tilts = caliBrate.wavetilts.fit2tiltimg(slitmask, flexure=_tilts_spat_flexure)
+        # get tilts (same as in extract)
+        tilts = caliBrate.wavetilts.fit2tiltimg(slitmask, flexure=sciImg.spat_flexure)
         waveImg = caliBrate.wv_calib.build_waveimg(tilts, slits, spat_flexure=sciImg.spat_flexure, spec_flexure=slitshift)
 
     # Apply a reference frame correction to each object and the waveimg

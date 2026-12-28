@@ -21,7 +21,8 @@ def test_wavetilts():
                         spat_order=np.array([3]),
                         spec_order=np.array([5]),
                         spat_id=np.array([150]),
-                        func2d='legendre2d')
+                        func2d='legendre2d',
+                        slit_cen=np.full((100,1), 150.))
 
     wvtilts = wavetilts.WaveTilts(**instant_dict)
     wvtilts.set_paths(data_output_path(''), 'A', '1', 'DET01')
@@ -67,7 +68,8 @@ def test_fit2tiltimg_negative_spat_id():
     wvtilts = wavetilts.WaveTilts(coeffs=coeffs, nslit=2,
                                   spat_order=np.array([3, 3]),
                                   spec_order=np.array([5, 5]),
-                                  spat_id=spat_id, func2d='legendre2d')
+                                  spat_id=spat_id, func2d='legendre2d',
+                                  slit_cen=np.tile([9.5, 29.5], (nspec, 1)))
 
     # Build a slitmask: -1 off-slit, spat_id on-slit (mimics slit_img output).
     slitmask = np.full((nspec, nspat), -1, dtype=int)
@@ -105,7 +107,7 @@ def test_ginga_products(tmp_path, monkeypatch):
         coeffs=np.ones((6,4,1)), nslit=1, spat_order=np.array([3]), spec_order=np.array([5]),
         spat_id=slits.spat_id, func2d='legendre2d',
         slits_filename=Path(slits.get_path()).name,
-        tiltimg_filename=Path(tiltimg.get_path()).name
+        tiltimg_filename=Path(tiltimg.get_path()).name, slit_cen=edges + 10.
     )
     tilts.calib_key = tiltimg.calib_key
 

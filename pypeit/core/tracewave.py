@@ -12,6 +12,7 @@ from IPython import embed
 from astropy.stats import sigma_clipped_stats
 
 from pypeit import log
+from pypeit import PypeItError
 from pypeit import utils
 from pypeit import tracepca
 
@@ -653,31 +654,70 @@ def trace_tilts(arcimg, lines_spec, lines_spat, thismask, slit_cen, inmask=None,
 
 def fit_tilts(trc_tilt_dict, thismask, slit_cen, spat_order=3, spec_order=4, maxdev=0.2,
               maxiter=100, sigrej=3.0, pad_spec=30, pad_spat=5, func2d='legendre2d',
-              minmax_extrap=(150.,1000.)):
-    """
-    THIS NEEDS A DOC STRING
+              minmax_extrap=(0.,0.)):
+    r"""
+    Fit a 2D model to the traced tilts of a single slit.
+
+    An arc line that crosses the slit center, :math:`x_c`, at spectral pixel
+    :math:`y_0` falls on spectral pixel :math:`y = y_0 + f(y_0, x-x_c(y_0))` at
+    spatial pixel :math:`x`.  The function :math:`f` is fit to the traced
+    lines.  The rest of the code needs the inverse, :math:`y_0(y, x-x_c(y))`,
+    which is the result of a second 2D fit to :math:`y`, evaluated for all
+    pixels on the (padded) slit.
+
+    Both fits use the spatial offset from the slit center instead of the
+    detector column.  The position of a column within a curved slit changes
+    with :math:`y`, so that the tilts would not be a low-order function of the
+    column.
+
+    Beyond the traced lines, the fit of :math:`f` is not constrained and can
+    diverge.  There, it is replaced by a fit to the same data that is linear in
+    :math:`y_0`, and these pixels have a low weight in the second fit; see
+    ``minmax_extrap``.
 
     Parameters
     ----------
-    trc_tilt_dict: dict
-        Diciontary containing tilt info
-    slitord_id : int
-        Slit ID, spatial; only used for QA
-    all_tilts:
-    order:
-    yorder:
-    func2D:
-    maskval:
-    setup:
-    doqa:
-    show_QA:
-    minmax_extrap: tuple or list, optional
-        Terminate extrapolation beyond measured arc lines at this pixel value below/above last line
-    out_dir:
+    trc_tilt_dict : :obj:`dict`
+        Traced tilts; see :func:`trace_tilts`.
+    thismask : :class:`numpy.ndarray`
+        Boolean image that selects the pixels on the slit.  Shape is
+        :math:`(N_{\rm spec}, N_{\rm spat})`.
+    slit_cen : :class:`numpy.ndarray`
+        Spatial pixel of the slit center at each spectral pixel.  Shape is
+        :math:`(N_{\rm spec},)`.
+    spat_order : :obj:`int`, optional
+        Order of the 2D fits in the spatial direction.
+    spec_order : :obj:`int`, optional
+        Order of the 2D fits in the spectral direction.
+    maxdev : :obj:`float`, optional
+        Maximum absolute deviation of the traced lines from the fit, in units
+        of the line FWHM.  Pixels with larger deviations are rejected.
+    maxiter : :obj:`int`, optional
+        Maximum number of rejection iterations of the fit to the traced lines.
+    sigrej : :obj:`float`, optional
+        Rejection threshold, in units of the uncertainty of the traced lines.
+    pad_spec : :obj:`int`, optional
+        Number of spectral pixels used to pad the slit for the second fit.
+        This includes lines that fall on the detector, but cross the slit
+        center beyond its edges.
+    pad_spat : :obj:`int`, optional
+        Number of spatial pixels used to pad the slit for the second fit.
+    func2d : :obj:`str`, optional
+        Function used for the 2D fits; see
+        :func:`~pypeit.core.fitting.robust_fit`.
+    minmax_extrap : :obj:`tuple`, :obj:`list`, :class:`numpy.ndarray`, optional
+        Number of spectral pixels below the first and above the last traced
+        line, respectively, over which the 2D fit to the traced lines is still
+        used.  Beyond that, it is replaced by the linear fit.
 
     Returns
     -------
-
+    tilt_fit_dict : :obj:`dict`
+        Parameters and coefficients (``coeff2``) of the 2D model of the tilts.
+        Use :func:`fit2tilts` to evaluate it.
+    trc_tilt_dict_out : :obj:`dict`
+        Copy of ``trc_tilt_dict`` with the additional results of the fit to the
+        traced lines.
     """
 
     nspec = trc_tilt_dict['nspec']
@@ -746,61 +786,76 @@ def fit_tilts(trc_tilt_dict, thismask, slit_cen, spat_order=3, spec_order=4, max
     log.info("RMS/FWHM: {}".format(rms_fit / fwhm))
 
     log.info('Inverting the fit to generate the tilts image')
-    spec_vec = np.arange(nspec)
-    spat_vec = np.arange(nspat)
-    spat_img, spec_img = np.meshgrid(spat_vec, spec_vec)
     # We do some padding here to guarantee that the tilts arc lines
     # falling off the image get tilted onto the image
-    spec_vec_pad = np.arange(-pad_spec, nspec + pad_spec)
-    spat_vec_pad = np.arange(-pad_spat, nspat + pad_spat)
     spat_img_pad, spec_img_pad = np.meshgrid(np.arange(-pad_spat, nspat + pad_spat),
                                              np.arange(-pad_spec, nspec + pad_spec))
-    slit_cen_pad = interpolate.interp1d(spec_vec, slit_cen, bounds_error=False,
-                                        fill_value='extrapolate')(spec_vec_pad)
     thismask_pad = np.zeros_like(spec_img_pad, dtype=bool)
     ind_spec, ind_spat = np.where(thismask)
-    # Center of the slit replicated spatially
-    slit_cen_img_pad = np.outer(slit_cen_pad, np.ones(nspat + 2 * pad_spat))
-    # Normalized spatial offset image (from central trace)
-    dspat_img_nrm = (spat_img_pad - slit_cen_img_pad) / xnspatmin1
-    # normalized spec image
-    spec_img_nrm = spec_img_pad / xnspecmin1
     # Embed the old thismask in the new larger padded thismask
     thismask_pad[ind_spec + pad_spec, ind_spat + pad_spat] = thismask[ind_spec, ind_spat]
     # Now grow the thismask_pad
     kernel = np.ones((2 * pad_spec, 2 * pad_spat)) / float(4 * pad_spec * pad_spat)
     thismask_grow = ndimage.convolve(thismask_pad.astype(float), kernel, mode='nearest') > 0.0
-    # Evaluate the tilts on the padded image grid
-    tiltpix = spec_img_pad[thismask_grow] + xnspecmin1 \
-              * pypeitFit.eval(spec_img_nrm[thismask_grow], x2=dspat_img_nrm[thismask_grow])
+    # Only use the pixels on the padded slit from here on
+    spec_pix = spec_img_pad[thismask_grow].astype(float)
+    spat_pix = spat_img_pad[thismask_grow].astype(float)
+    # Slit center, also beyond the edges of the detector
+    slit_cen_func = interpolate.interp1d(
+        np.arange(nspec), slit_cen, bounds_error=False, fill_value='extrapolate'
+    )
+    dspat_nrm = (spat_pix - slit_cen_func(spec_pix)) / xnspatmin1
+    # Evaluate the spectral offset of the lines on the padded image grid
+    delta_pix = xnspecmin1 * pypeitFit.eval(spec_pix / xnspecmin1, x2=dspat_nrm)
+
+    # Avoid substantial extrapolation.  The 2D fit diverges beyond the traced
+    # lines, so replace it by one that is linear in the spectral direction.  If
+    # the 2D fit rejected everything, its coefficients (and the tilts) are 0.
+    extrap = np.zeros(spec_pix.shape, dtype=bool)
+    if np.any(fitmask):
+        extrap = (
+            (spec_pix < np.min(tilts_spec[fitmask]) - minmax_extrap[0])
+            | (spec_pix > np.max(tilts_spec[fitmask]) + minmax_extrap[1])
+        )
+    if np.any(extrap):
+        linear_fit = fitting.robust_fit(
+            tilts_spec.flatten() / xnspecmin1,
+            (tilts.flatten() - tilts_spec.flatten()) / xnspecmin1,
+            [min(spec_order, 1), spat_order], x2=tilts_dspat.flatten() / xnspatmin1,
+            in_gpm=fitmask.flatten(), invvar=tilts_ivar, function=func2d, maxiter=0,
+            minx=0.0, maxx=1.0, minx2=-1.0, maxx2=1.0
+        )
+        delta_pix[extrap] = xnspecmin1 * linear_fit.eval(
+            spec_pix[extrap] / xnspecmin1, x2=dspat_nrm[extrap]
+        )
+    # Spectral pixel on which the light falls
+    tiltpix = spec_pix + delta_pix
 
     # Now do one last fit to invert the function above to obtain the
-    # final tilts model in normalized image coordinates
+    # final tilts model in normalized image coordinates.  This also uses the
+    # offset from the slit center, but at the pixel on which the light falls.
     inmask = np.isfinite(tiltpix)
-    sigma = np.full_like(spec_img_pad, 10.0)
-
-    # Avoid substantial extrapolation..
-    low = spec_img_pad[thismask_grow] < np.min(tilts_spec - minmax_extrap[0])
-    tiltpix[low] = spec_img_pad[thismask_grow][low]
-    sigma[thismask_grow][low] = sigma[thismask_grow][low] * 10.
-    high = spec_img_pad[thismask_grow] > np.max(tilts_spec + minmax_extrap[1])
-    tiltpix[high] = spec_img_pad[thismask_grow][high]
-    sigma[thismask_grow][high] = sigma[thismask_grow][high] * 10.
+    dspat_nrm = (spat_pix - slit_cen_func(tiltpix)) / xnspatmin1
+    # Limit the influence of the extrapolated pixels on the traced region.  Note
+    # that polyfit2d_general multiplies the residuals by the inverse variance,
+    # so this decreases the weight of these pixels in the fit by a factor of 81.
+    sigma = np.full(spec_pix.size, 10.0)
+    sigma[extrap] *= 3.
 
     # JFH What I find confusing is that this last fit was actually what
     # Burles was doing on the raw tilts, so why was that failing?
-    tilts_ivar1 = utils.inverse((sigma[thismask_grow] / xnspecmin1) ** 2)
+    tilts_ivar1 = utils.inverse((sigma / xnspecmin1) ** 2)
     # JFH Something appers wrong in this fit for LRIS-red with a
     # science frame as the tilt image. It appears to be rejecting too
     # much in this fit, which is just a simple inversion of the fit
     # above. Perhaps the noise and maxdev need to be cranked up. That
     # is my suspicion.
     #fitmask_tilts, coeff2_tilts \
-    pypeitFit = fitting.robust_fit(tiltpix / xnspecmin1, spec_img_pad[thismask_grow] / xnspecmin1,
-                                   fitxy, x2=spat_img_pad[thismask_grow] / xnspatmin1,
+    pypeitFit = fitting.robust_fit(tiltpix / xnspecmin1, spec_pix / xnspecmin1,
+                                   fitxy, x2=dspat_nrm,
                                    invvar=tilts_ivar1, upper=5.0, lower=5.0,
                                    maxdev=10.0 / xnspecmin1, in_gpm=inmask, function=func2d,
-                                   maxiter=20, minx=0.0, maxx=1.0, minx2=0.0, maxx2=1.0,
+                                   maxiter=20, minx=0.0, maxx=1.0, minx2=-1.0, maxx2=1.0,
                                    use_mad=False, sticky=False)
     # JFH changed above to use stick=False, to limit the amount of rejection
     irej = np.logical_not(pypeitFit.bool_gpm) & inmask
@@ -811,7 +866,7 @@ def fit_tilts(trc_tilt_dict, thismask, slit_cen, spat_order=3, spec_order=4, max
     tilt_fit_dict = dict(nspec=nspec, nspat=nspat, ngood_lines=np.sum(use_tilt),
                          npix_fit=np.sum(tot_mask), npix_rej=np.sum(np.logical_not(fitmask)),
                          coeff2=pypeitFit.fitc, spec_order=spec_order, spat_order=spat_order,
-                         minx=0.0, maxx=1.0, minx2=0.0, maxx2=1.0, func=func2d,
+                         minx=0.0, maxx=1.0, minx2=-1.0, maxx2=1.0, func=func2d,
                          pypeitFit=pypeitFit)
 
 
@@ -843,7 +898,7 @@ def fit_tilts(trc_tilt_dict, thismask, slit_cen, spat_order=3, spec_order=4, max
     # log.info("RMS/FWHM: {}".format(rms_real/fwhm))
 
 
-def fit2tilts(shape, coeff2, func2d, spat_shift=None, slit_mask=None):
+def fit2tilts(shape, coeff2, func2d, slit_cen, slit_mask=None):
     """
     Evaluate the wavelength tilt model.
 
@@ -858,13 +913,14 @@ def fit2tilts(shape, coeff2, func2d, spat_shift=None, slit_mask=None):
     shape : tuple of ints,
         shape of image
     coeff2 : `numpy.ndarray`_, float
-        result of griddata tilt fit
+        Coefficients of the 2D fit to the tilts; see :func:`fit_tilts`.
     func2d : str
         the 2d function used to fit the tilts
-    spat_shift : float, optional
-        Spatial shift to be added to image pixels before evaluation.
-        If you are accounting for flexure, then you probably wish to
-        input -1*flexure_shift into this parameter.
+    slit_cen : :class:`numpy.ndarray`
+        Spatial pixel of the slit center at each spectral pixel of the image.
+        The tilts are a function of the spatial offset from the slit center, so
+        this must be the same trace as used by :func:`fit_tilts`, shifted by
+        the spatial flexure between the two images.
     slit_mask : `numpy.ndarray`_, bool, optional
         Boolean mask with the same shape as the image.  If provided,
         tilts are evaluated only where ``slit_mask`` is ``True`` and
@@ -877,13 +933,17 @@ def fit2tilts(shape, coeff2, func2d, spat_shift=None, slit_mask=None):
         image. This output is used in the pipeline.
 
     """
-    _spat_shift = 0. if spat_shift is None else spat_shift
     nspec, nspat = shape
+    if slit_cen.shape != (nspec,):
+        raise PypeItError(
+            f'The slit center has shape {slit_cen.shape}, but the image has {nspec} spectral '
+            'pixels.'
+        )
     xnspecmin1 = float(nspec - 1)
     xnspatmin1 = float(nspat - 1)
 
     pypeitFit = fitting.PypeItFit(fitc=coeff2, minx=0.0, maxx=1.0,
-                                  minx2=0.0, maxx2=1.0, func=func2d)
+                                  minx2=-1.0, maxx2=1.0, func=func2d)
 
     if slit_mask is None:
         spat_pix, spec_pix = map(
@@ -892,7 +952,9 @@ def fit2tilts(shape, coeff2, func2d, spat_shift=None, slit_mask=None):
     else:
         spec_pix, spat_pix = np.where(slit_mask)
 
-    tilts_vals = pypeitFit.eval(spec_pix / xnspecmin1, x2=(spat_pix - _spat_shift) / xnspatmin1)
+    tilts_vals = pypeitFit.eval(
+        spec_pix / xnspecmin1, x2=(spat_pix - slit_cen[spec_pix]) / xnspatmin1
+    )
     tilts_vals = np.fmax(np.fmin(tilts_vals, 1.2), -0.2)
     tilts = np.zeros(shape, dtype=float)
     tilts[(spec_pix,spat_pix)] = tilts_vals

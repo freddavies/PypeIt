@@ -4505,9 +4505,13 @@ class WaveTiltsPar(ParSet):
                               'This can be a single number or a list/array providing the value for each slit'
 
 
-        defaults['minmax_extrap'] = [150., 1000.]
+        defaults['minmax_extrap'] = [0., 0.]
         dtypes['minmax_extrap'] = [list, np.ndarray]
-        descr['minmax_extrap'] = 'Sets how far below the last measured tilt line is extrapolated in tracewave.fit_tilts()'
+        descr['minmax_extrap'] = 'Number of spectral pixels below the first and above the last ' \
+                                 'traced line, respectively, over which the 2D fit to the ' \
+                                 'tilts is still used.  Beyond that, the tilts are ' \
+                                 'extrapolated with a fit that is linear in the spectral ' \
+                                 'direction.'
 
         defaults['func2d'] = 'legendre2d'
         dtypes['func2d'] = str
