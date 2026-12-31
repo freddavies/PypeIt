@@ -184,4 +184,11 @@ Bug Fixes
   illumination profile (e.g., JWST/NIRSpec).
 - ``pypeit_chk_tilts`` failed if the Slits file was written by a previous
   version of PypeIt.  It now shows the tilts without the slits.
+- Arc lines with a tilt that does not match the other lines of the slit/order are
+  no longer used to fit the wavelength tilts.  For example, light of a saturated
+  line in the neighboring order was used as the last line of order 16 of
+  VLT/X-Shooter VIS.  The tilts beyond the last real line (1.017 microns) were
+  wrong by up to several pixels.  Use the new parameter ``maxdev_lines``
+  (``[calibrations][[tilts]]``) to change the threshold; see
+  :ref:`wavetilts_outlying_lines`.
 

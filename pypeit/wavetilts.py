@@ -628,6 +628,7 @@ class BuildWaveTilts:
                                            spat_order=spat_order,
                                            maxdev_tracefit=self.par['maxdev_tracefit'],
                                            sigrej_trace=self.par['sigrej_trace'],
+                                           maxdev_lines=self.par['maxdev_lines'],
                                            debug_pca=debug_pca, show_tracefits=show_tracefits)
 
         # Return

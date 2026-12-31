@@ -4437,7 +4437,7 @@ class WaveTiltsPar(ParSet):
     def __init__(self, idsonly=None, tracethresh=None, sig_neigh=None, nfwhm_neigh=None,
                  maxdev_tracefit=None, sigrej_trace=None, spat_order=None, spec_order=None,
                  func2d=None, maxdev2d=None, sigrej2d=None, rm_continuum=None, cont_rej=None,
-                 minmax_extrap=None):
+                 minmax_extrap=None, maxdev_lines=None):
 
         # Grab the parameter names and values from the function
         # arguments
@@ -4490,6 +4490,15 @@ class WaveTiltsPar(ParSet):
         defaults['sigrej_trace'] = 3.0
         dtypes['sigrej_trace'] = [int, float]
         descr['sigrej_trace'] = 'Outlier rejection significance to determine which traced arc lines should be included in the global fit'
+
+        defaults['maxdev_lines'] = 0.25
+        dtypes['maxdev_lines'] = [int, float]
+        descr['maxdev_lines'] = 'Maximum deviation (in units of fwhm) of the tilt of an arc line ' \
+                                'from the trend of the other lines in the same slit/order.  ' \
+                                'Lines with a larger deviation are not used, because they are ' \
+                                'either not arc lines of this slit/order (e.g., light of a ' \
+                                'saturated line in the neighboring order) or not traced well.  ' \
+                                'Use a large value to skip this test.'
 
         defaults['spat_order'] = 3
         dtypes['spat_order'] = [int, float, list, np.ndarray]
@@ -4580,7 +4589,7 @@ class WaveTiltsPar(ParSet):
         k = np.array([*cfg.keys()])
         parkeys = ['idsonly', 'tracethresh', 'sig_neigh', 'maxdev_tracefit', 'sigrej_trace',
                    'nfwhm_neigh', 'spat_order', 'spec_order', 'func2d', 'maxdev2d', 'sigrej2d',
-                   'rm_continuum', 'cont_rej', 'minmax_extrap'] #'cont_function', 'cont_order',
+                   'rm_continuum', 'cont_rej', 'minmax_extrap', 'maxdev_lines'] #'cont_function', 'cont_order',
 
         badkeys = np.array([pk not in parkeys for pk in k])
         if np.any(badkeys):

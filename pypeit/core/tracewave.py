@@ -524,8 +524,122 @@ def trace_tilts_work(arcimg, lines_spec, lines_spat, thismask, slit_cen, inmask=
                 tilts_mask=tilts_mask)
 
 
+def find_outlying_lines(trace_dict, maxdev=0.25, sigrej=5.0, edge_frac=0.8, min_lines=8,
+                        max_frac=0.25):
+    r"""
+    Find traced lines with a tilt that does not match that of the other lines.
+
+    The tilt of the arc lines changes smoothly along the spectral direction.  A
+    trace that is clearly off this trend is wrong.  It may not be an arc line of
+    this slit at all, but, e.g., light of a saturated line in the neighboring
+    echelle order; or it is a line that was not traced well, e.g., because of
+    bad pixels or the edge of the detector.  Such a trace is harmful if it is
+    the first or last one of the slit, because the 2D fit to the tilts (see
+    :func:`fit_tilts`) then follows it instead of rejecting it.
+
+    The tilt of a line is quantified by its spectral offsets from the slit
+    center at two positions, one close to each edge of the slit.  These are
+    compared with the offsets predicted by fits to all *other* lines, which are
+    polynomials of the spectral pixel.  A line is an outlier if it is off the
+    linear, the quadratic, *and* the cubic prediction by more than both
+    ``maxdev`` and ``sigrej`` times the uncertainty of the prediction.  The
+    uncertainty includes the scatter of the other lines and increases with the
+    distance from them, so that isolated lines are not rejected just because
+    the fit is poorly constrained.
+
+    The worst outlier is removed, and the procedure repeats until there are no
+    outliers left.  Two outliers beyond the other lines can hide each other.
+    The first two lines, the last two lines, and the first and the last line are
+    therefore also tested as pairs.
+
+    Parameters
+    ----------
+    trace_dict : :obj:`dict`
+        Traced lines; see :func:`trace_tilts_work`.
+    maxdev : :obj:`float`, optional
+        Maximum deviation of the offset of a line from its prediction, in units
+        of the line FWHM.
+    sigrej : :obj:`float`, optional
+        Maximum deviation of the offset of a line from its prediction, in units
+        of the uncertainty of the prediction.
+    edge_frac : :obj:`float`, optional
+        Positions at which the lines are compared, as a fraction of the
+        distance between the slit center and the slit edges.  Lines that are
+        not measured this far from the slit center on both sides are ignored.
+    min_lines : :obj:`int`, optional
+        Minimum number of lines needed to look for outliers.
+    max_frac : :obj:`float`, optional
+        Maximum fraction of outliers.  If there are more, the tilts do not
+        follow a common trend, and none of the lines are outliers.
+
+    Returns
+    -------
+    outlier : :class:`numpy.ndarray`
+        Boolean array that selects the outliers.  Shape is
+        :math:`(N_{\rm lines},)`.
+    """
+    outlier = np.zeros(trace_dict['nlines'], dtype=bool)
+    dspat = trace_dict['tilts_dspat']
+    on_slit = trace_dict['tilts_mask']
+    measured = on_slit & np.logical_not(trace_dict['tilts_bpm'])
+
+    # Lines that are measured between the two positions
+    lines = np.where(trace_dict['use_tilt'] & np.any(measured, axis=0))[0]
+    if lines.size < min_lines:
+        return outlier
+    edges = np.array([dspat[measured[:,i],i][[0,-1]] for i in lines])
+    position = edge_frac * np.median(edges, axis=0)
+    lines = lines[(edges[:,0] <= position[0]) & (edges[:,1] >= position[1])]
+    if lines.size < min_lines:
+        return outlier
+
+    # Offsets from the slit center in units of the FWHM
+    spec = trace_dict['tilts_spec'][0,lines]
+    offset = np.array([
+        np.interp(position, dspat[on_slit[:,i],i], trace_dict['tilts_fit'][on_slit[:,i],i])
+        for i in lines
+    ])
+    offset = (offset - spec[:,None]) / trace_dict['fwhm']
+
+    # Polynomials used to predict the offsets
+    x = 2 * (spec - np.amin(spec)) / np.ptp(spec) - 1
+    basis = [np.polynomial.legendre.legvander(x, order) for order in [1, 2, 3]]
+
+    def deviation(test, good):
+        """
+        Deviation of the ``test`` lines from the prediction by the other
+        ``good`` lines, relative to the maximum that is allowed.
+        """
+        other = np.setdiff1d(good, test)
+        ratio = np.zeros((len(basis), len(test)))
+        for i, vander in enumerate(basis):
+            # Each row has the weights of the other lines in the prediction
+            weights = vander @ np.linalg.pinv(vander[other])
+            resid = np.absolute(offset - weights @ offset[other])
+            scatter = 1.4826 * np.median(resid[other], axis=0) \
+                        * np.sqrt(other.size / (other.size - vander.shape[1]))
+            error = scatter * np.sqrt(1 + np.sum(weights[test]**2, axis=1))[:,None]
+            ratio[i] = np.amax(resid[test] / np.maximum(maxdev, sigrej * error), axis=1)
+        return np.amin(ratio)
+
+    good = np.arange(lines.size)
+    while good.size >= min_lines:
+        tests = [[i] for i in good] + [good[:2], good[-2:], good[[0,-1]]]
+        ratio = [deviation(test, good) for test in tests]
+        worst = np.argmax(ratio)
+        if ratio[worst] <= 1:
+            break
+        good = np.setdiff1d(good, tests[worst])
+        if good.size < (1 - max_frac) * lines.size:
+            log.warning('The tilts of too many lines do not match each other.  Using all of them.')
+            return outlier
+
+    outlier[np.delete(lines, good)] = True
+    return outlier
+
+
 def trace_tilts(arcimg, lines_spec, lines_spat, thismask, slit_cen, inmask=None, gauss=False,
-                fwhm=4.0, spat_order=5, maxdev_tracefit=0.2, sigrej_trace=3.0,
+                fwhm=4.0, spat_order=5, maxdev_tracefit=0.2, sigrej_trace=3.0, maxdev_lines=0.25,
                 max_badpix_frac=0.30, tcrude_nave=5, npca=2, coeff_npoly_pca=2, sigrej_pca=2.0,
                 debug_pca=False, show_tracefits=False):
     """
@@ -565,6 +679,10 @@ def trace_tilts(arcimg, lines_spec, lines_spat, thismask, slit_cen, inmask=None,
         the polynomial fit. We then analyze the distribution of maximxum
         absolute deviations (MADs) for all the lines, and reject sigrej_trace
         outliers from that distribution.
+    maxdev_lines : float, default = 0.25, optional
+        Maximum deviation of the tilt of a line from the trend of the other
+        lines, in units of the fwhm.  Lines above this are not used; see
+        :func:`find_outlying_lines`.
     max_badpix_frac: float, default = 0.30, optional
         Maximum fraction of total pixels that can be masked by the trace_gweight
         algorithm (because the residuals are too large) to still be usable for
@@ -645,10 +763,21 @@ def trace_tilts(arcimg, lines_spec, lines_spat, thismask, slit_cen, inmask=None,
                                             upper=sigrej_pca, debug=debug_pca)
 
         # Now trace again with the PCA predictions as the starting crutches
-        return trace_tilts_work(arcimg, lines_spec, lines_spat, thismask, slit_cen, inmask=inmask,
-                                gauss=gauss, tilts_guess=pca_fit, fwhm=fwhm, spat_order=spat_order,
-                                maxdev_tracefit=maxdev_tracefit, sigrej_trace=sigrej_trace,
-                                max_badpix_frac=max_badpix_frac, show_tracefits=show_tracefits)
+        trace_dict = trace_tilts_work(arcimg, lines_spec, lines_spat, thismask, slit_cen,
+                                      inmask=inmask, gauss=gauss, tilts_guess=pca_fit, fwhm=fwhm,
+                                      spat_order=spat_order, maxdev_tracefit=maxdev_tracefit,
+                                      sigrej_trace=sigrej_trace, max_badpix_frac=max_badpix_frac,
+                                      show_tracefits=show_tracefits)
+
+        # Do not use lines with a tilt that is clearly off the trend of the others
+        outlier = find_outlying_lines(trace_dict, maxdev=maxdev_lines)
+        if np.any(outlier):
+            spec = ', '.join(f'{s:.1f}' for s in trace_dict['tilts_spec'][0,outlier])
+            log.warning(f'Rejected {np.sum(outlier)} line(s) with a tilt that does not match the '
+                        f'other lines.  Spectral pixel(s) at the slit center: {spec}')
+            trace_dict['use_tilt'] &= np.logical_not(outlier)
+            trace_dict['nuse'] = np.sum(trace_dict['use_tilt'])
+        return trace_dict
 
 
 def fit_tilts(trc_tilt_dict, thismask, slit_cen, spat_order=3, spec_order=4, maxdev=0.2,

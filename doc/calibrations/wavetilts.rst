@@ -23,9 +23,12 @@ Here is the code flow:
 
         ii.  Fit the individual arc lines
 
-        iii.  2D Fit to the offset from pixcen
+        iii.  Reject lines with a tilt that does not match the other lines;
+              see :ref:`wavetilts_outlying_lines`
 
-        iv. Save
+        iv.  2D Fit to the offset from pixcen
+
+        v. Save
 
 .. TODO: WE SHOULD CONSIDER ADDING SOME OF THESE NOTEBOOKS DIRECTLY TO THE DOCS
 .. USING NBSPHINX: https://nbsphinx.readthedocs.io/
@@ -62,6 +65,29 @@ are short on lines near the spectral edges of the slit/order, e.g.:
             tracethresh = 10.
 
 We tune this parameter for the various instruments.
+
+.. _wavetilts_outlying_lines:
+
+Outlying Lines
+--------------
+
+The tilt of the arc lines changes smoothly along the slit/order.  Lines that are
+clearly off the trend of the other lines are not used.  They are either not arc
+lines of this slit/order (e.g., light of a saturated line in the neighboring
+order) or lines that were not traced well.  The log lists the spectral pixels of
+the lines that are rejected.
+
+A line is rejected if, close to the edges of the slit/order, it is more than 0.25
+times the FWHM off the trend.  To change this threshold, e.g.:
+
+.. code-block:: ini
+
+    [calibrations]
+        [[tilts]]
+            maxdev_lines = 0.5
+
+Use a large value to keep all lines.  All lines are also kept if there are fewer
+than 8, or if more than a quarter of them are off the trend.
 
 Spatial Order
 -------------
